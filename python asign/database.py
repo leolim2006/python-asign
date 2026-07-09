@@ -1,0 +1,631 @@
+"""
+database.py
+Handles all SQLite persistence for the University Facilities Booking App.
+Also contains the 'manager' classes that implement the business logic for
+each module described in the assignment brief:
+
+    a. Room Reservation Management        -> BookingManager (category='Room')
+    b. Sports & Recreation Booking Mgmt    -> BookingManager (category='Sports')
+    c. Equipment Booking Management        -> BookingManager (category='Equipment')
+    d. Facility & Resource Management      -> FacilityManager
+    e. Facility Usage & Maintenance Mgmt   -> UsageManager, MaintenanceManager
+"""
+
+import re
+import sqlite3
+import hashlib
+import secrets
+from datetime import datetime, date, timedelta
+
+DB_NAME = "facility_booking.db"
+
+# Student ID card format: 2 digits + 3 capital letters + 5 digits, e.g. 23WMR12345
+STUDENT_ID_RE = re.compile(r"^\d{2}[A-Z]{3}\d{5}$")
+# Card expiry date as printed on the card: DD-MM-YYYY
+EXPIRY_DATE_RE = re.compile(r"^\d{2}-\d{2}-\d{4}$")
+# Barcode number printed under the barcode: digits only
+BARCODE_NUMBER_RE = re.compile(r"^\d{6,14}$")
+
+
+# --------------------------------------------------------------------------
+# DATABASE LAYER
+# --------------------------------------------------------------------------
+class Database:
+    """Thin wrapper around a single SQLite connection shared by the app."""
+
+    def __init__(self, db_name: str = DB_NAME):
+        self.conn = sqlite3.connect(db_name)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self._create_tables()
+        self._migrate_users_table()
+        self._seed_data()
+
+    # ---- schema -----------------------------------------------------
+    def _migrate_users_table(self):
+        """
+        Adds the student-ID-card columns to a `users` table created by an
+        older version of this app (before card scanning existed), so
+        upgrading doesn't require deleting the existing database file.
+        """
+        cur = self.conn.cursor()
+        existing_cols = {row["name"] for row in cur.execute("PRAGMA table_info(users)").fetchall()}
+        for col in ("student_id", "expiry_date", "barcode_number"):
+            if col not in existing_cols:
+                cur.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
+        self.conn.commit()
+        # Non-unique index (SQLite can't add a UNIQUE constraint via ALTER
+        # TABLE); uniqueness for a filled-in student_id is instead enforced
+        # in UserManager.add_user/update_user before the write happens.
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_users_student_id ON users(student_id)")
+        self.conn.commit()
+
+    def _create_tables(self):
+        cur = self.conn.cursor()
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('Student','Faculty','Staff','Admin')),
+                email TEXT,
+                student_id TEXT,
+                expiry_date TEXT,
+                barcode_number TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS facilities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL CHECK(category IN ('Room','Sports','Equipment')),
+                type TEXT NOT NULL,
+                capacity INTEGER DEFAULT 0,
+                location TEXT,
+                condition TEXT NOT NULL DEFAULT 'Good'
+                    CHECK(condition IN ('Good','Fair','Under Maintenance','Out of Service')),
+                status TEXT NOT NULL DEFAULT 'Available'
+                    CHECK(status IN ('Available','Booked','Maintenance'))
+            );
+
+            CREATE TABLE IF NOT EXISTS bookings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                facility_id INTEGER NOT NULL REFERENCES facilities(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                booking_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                purpose TEXT,
+                status TEXT NOT NULL DEFAULT 'Pending'
+                    CHECK(status IN ('Pending','Approved','Cancelled','Completed')),
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS maintenance_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                facility_id INTEGER NOT NULL REFERENCES facilities(id) ON DELETE CASCADE,
+                log_date TEXT NOT NULL,
+                description TEXT,
+                status TEXT NOT NULL DEFAULT 'Reported'
+                    CHECK(status IN ('Reported','In Progress','Resolved')),
+                reported_by TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                facility_id INTEGER NOT NULL REFERENCES facilities(id) ON DELETE CASCADE,
+                booking_id INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
+                check_in TEXT,
+                check_out TEXT,
+                notes TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS admins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        self.conn.commit()
+
+    # ---- demo seed data ----------------------------------------------
+    def _seed_data(self):
+        cur = self.conn.cursor()
+        cur.execute("SELECT COUNT(*) AS c FROM users")
+        if cur.fetchone()["c"] == 0:
+            cur.executemany(
+                "INSERT INTO users (name, role, email) VALUES (?,?,?)",
+                [
+                    ("Leo Tan", "Student", "leo@uni.edu"),
+                    ("Dr. Aisha Rahman", "Faculty", "aisha@uni.edu"),
+                    ("Facilities Office", "Admin", "facilities@uni.edu"),
+                ],
+            )
+        cur.execute("SELECT COUNT(*) AS c FROM facilities")
+        if cur.fetchone()["c"] == 0:
+            cur.executemany(
+                "INSERT INTO facilities (name, category, type, capacity, location, condition, status) "
+                "VALUES (?,?,?,?,?,?,?)",
+                [
+                    ("LR-101", "Room", "Lecture Hall", 120, "Block A", "Good", "Available"),
+                    ("Classroom 3B", "Room", "Classroom", 40, "Block B", "Good", "Available"),
+                    ("Comp Lab 2", "Room", "Lab", 30, "Block C", "Good", "Available"),
+                    ("Main Gym", "Sports", "Gym", 60, "Sports Complex", "Good", "Available"),
+                    ("Badminton Court 1", "Sports", "Court", 4, "Sports Complex", "Good", "Available"),
+                    ("Swimming Pool", "Sports", "Pool", 50, "Sports Complex", "Fair", "Available"),
+                    ("Field A", "Sports", "Field", 22, "Outdoor Grounds", "Good", "Available"),
+                    ("Projector #1", "Equipment", "Projector", 1, "AV Store", "Good", "Available"),
+                    ("Laptop Set (x10)", "Equipment", "Laptop", 10, "IT Store", "Good", "Available"),
+                    ("Oscilloscope", "Equipment", "Lab Instrument", 1, "Electronics Lab", "Good", "Available"),
+                ],
+            )
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
+# --------------------------------------------------------------------------
+# USER MANAGER
+# --------------------------------------------------------------------------
+class UserManager:
+    # Student ID cards don't print an email address or role, so scanning a
+    # card auto-fills those two from the student ID instead of leaving them
+    # blank. Adjust the domain here if your institution uses a different one.
+    DEFAULT_EMAIL_DOMAIN = "tarumt.edu.my"
+    DEFAULT_SCAN_ROLE = "Student"
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    @classmethod
+    def suggest_email(cls, student_id, domain=None):
+        """Best-guess student email derived from the card's student ID,
+        e.g. '23WMR12345' -> '23wmr12345@tarumt.edu.my'. Returns "" if the
+        student ID isn't in the expected format."""
+        student_id = (student_id or "").strip().upper()
+        if not cls.validate_student_id(student_id):
+            return ""
+        return f"{student_id.lower()}@{domain or cls.DEFAULT_EMAIL_DOMAIN}"
+
+    # ---- validation ----------------------------------------------------
+    @staticmethod
+    def validate_student_id(student_id):
+        """Format: 2 digits + 3 capital letters + 5 digits, e.g. 23WMR12345."""
+        return bool(STUDENT_ID_RE.match((student_id or "").strip().upper()))
+
+    @staticmethod
+    def validate_expiry_date(expiry_date):
+        """Format: DD-MM-YYYY, as printed on the card."""
+        value = (expiry_date or "").strip()
+        if not EXPIRY_DATE_RE.match(value):
+            return False
+        try:
+            datetime.strptime(value, "%d-%m-%Y")
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def validate_barcode_number(barcode_number):
+        """Digits only, matching what the printed barcode encodes."""
+        return bool(BARCODE_NUMBER_RE.match((barcode_number or "").strip()))
+
+    def _assert_unique_student_id(self, student_id, ignore_user_id=None):
+        if not student_id:
+            return
+        row = self.find_by_student_id(student_id)
+        if row and row["id"] != ignore_user_id:
+            raise ValueError(f"Student ID '{student_id}' is already assigned to {row['name']}.")
+
+    # ---- reads -----------------------------------------------------------
+    def list_users(self):
+        return self.db.conn.execute("SELECT * FROM users ORDER BY name").fetchall()
+
+    def get_user(self, user_id):
+        return self.db.conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+
+    def find_by_student_id(self, student_id):
+        student_id = (student_id or "").strip().upper()
+        if not student_id:
+            return None
+        return self.db.conn.execute(
+            "SELECT * FROM users WHERE student_id=?", (student_id,)
+        ).fetchone()
+
+    def search_users(self, search_text=None, role=None):
+        query = "SELECT * FROM users WHERE 1=1"
+        params = []
+        if role and role != "All":
+            query += " AND role=?"
+            params.append(role)
+        if search_text:
+            query += " AND (name LIKE ? OR student_id LIKE ? OR email LIKE ?)"
+            like = f"%{search_text}%"
+            params += [like, like, like]
+        query += " ORDER BY name"
+        return self.db.conn.execute(query, params).fetchall()
+
+    # ---- writes ------------------------------------------------------------
+    def add_user(self, name, role, email="", student_id="", expiry_date="", barcode_number=""):
+        name = (name or "").strip()
+        student_id = (student_id or "").strip().upper()
+        expiry_date = (expiry_date or "").strip()
+        barcode_number = (barcode_number or "").strip()
+
+        if not name:
+            raise ValueError("Name is required.")
+        if student_id and not self.validate_student_id(student_id):
+            raise ValueError("Student ID must be 2 digits + 3 capital letters + 5 digits, "
+                              "e.g. 23WMR12345.")
+        if expiry_date and not self.validate_expiry_date(expiry_date):
+            raise ValueError("Expiry date must be a valid DD-MM-YYYY date, e.g. 00-00-0000.")
+        if barcode_number and not self.validate_barcode_number(barcode_number):
+            raise ValueError("Barcode number must be 6-14 digits.")
+        self._assert_unique_student_id(student_id)
+
+        cur = self.db.conn.execute(
+            "INSERT INTO users (name, role, email, student_id, expiry_date, barcode_number) "
+            "VALUES (?,?,?,?,?,?)",
+            (name, role, email, student_id or None, expiry_date or None, barcode_number or None),
+        )
+        self.db.conn.commit()
+        return cur.lastrowid
+
+    def update_user(self, user_id, **fields):
+        if not fields:
+            return
+        if "student_id" in fields and fields["student_id"]:
+            fields["student_id"] = fields["student_id"].strip().upper()
+            if not self.validate_student_id(fields["student_id"]):
+                raise ValueError("Student ID must be 2 digits + 3 capital letters + 5 digits, "
+                                  "e.g. 23WMR12345.")
+            self._assert_unique_student_id(fields["student_id"], ignore_user_id=user_id)
+        if "expiry_date" in fields and fields["expiry_date"] and not self.validate_expiry_date(fields["expiry_date"]):
+            raise ValueError("Expiry date must be a valid DD-MM-YYYY date, e.g. 00-00-0000.")
+        if "barcode_number" in fields and fields["barcode_number"] and not self.validate_barcode_number(fields["barcode_number"]):
+            raise ValueError("Barcode number must be 6-14 digits.")
+
+        cols = ", ".join(f"{k}=?" for k in fields)
+        vals = list(fields.values()) + [user_id]
+        self.db.conn.execute(f"UPDATE users SET {cols} WHERE id=?", vals)
+        self.db.conn.commit()
+
+    def delete_user(self, user_id):
+        self.db.conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+        self.db.conn.commit()
+
+
+# --------------------------------------------------------------------------
+# FACILITY & RESOURCE MANAGER  (module d)
+# --------------------------------------------------------------------------
+class FacilityManager:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def list_facilities(self, category=None):
+        if category and category != "All":
+            return self.db.conn.execute(
+                "SELECT * FROM facilities WHERE category=? ORDER BY name", (category,)
+            ).fetchall()
+        return self.db.conn.execute("SELECT * FROM facilities ORDER BY category, name").fetchall()
+
+    def get_facility(self, facility_id):
+        return self.db.conn.execute(
+            "SELECT * FROM facilities WHERE id=?", (facility_id,)
+        ).fetchone()
+
+    def add_facility(self, name, category, ftype, capacity, location, condition="Good"):
+        cur = self.db.conn.execute(
+            "INSERT INTO facilities (name, category, type, capacity, location, condition, status) "
+            "VALUES (?,?,?,?,?,?, 'Available')",
+            (name, category, ftype, capacity, location, condition),
+        )
+        self.db.conn.commit()
+        return cur.lastrowid
+
+    def update_facility(self, facility_id, **fields):
+        if not fields:
+            return
+        cols = ", ".join(f"{k}=?" for k in fields)
+        vals = list(fields.values()) + [facility_id]
+        self.db.conn.execute(f"UPDATE facilities SET {cols} WHERE id=?", vals)
+        self.db.conn.commit()
+
+    def delete_facility(self, facility_id):
+        self.db.conn.execute("DELETE FROM facilities WHERE id=?", (facility_id,))
+        self.db.conn.commit()
+
+    def set_condition(self, facility_id, condition):
+        status = "Maintenance" if condition in ("Under Maintenance", "Out of Service") else "Available"
+        self.db.conn.execute(
+            "UPDATE facilities SET condition=?, status=? WHERE id=?",
+            (condition, status, facility_id),
+        )
+        self.db.conn.commit()
+
+    def utilization_report(self):
+        """Returns booking-count per facility -> used for statistics/reports."""
+        return self.db.conn.execute(
+            """
+            SELECT f.id, f.name, f.category,
+                   COUNT(b.id) AS total_bookings,
+                   SUM(CASE WHEN b.status='Approved' THEN 1 ELSE 0 END) AS approved,
+                   SUM(CASE WHEN b.status='Cancelled' THEN 1 ELSE 0 END) AS cancelled
+            FROM facilities f
+            LEFT JOIN bookings b ON b.facility_id = f.id
+            GROUP BY f.id
+            ORDER BY total_bookings DESC
+            """
+        ).fetchall()
+
+
+# --------------------------------------------------------------------------
+# BOOKING MANAGER  (modules a, b, c share this engine, filtered by category)
+# --------------------------------------------------------------------------
+class BookingManager:
+    def __init__(self, db: Database, facility_manager: FacilityManager):
+        self.db = db
+        self.fm = facility_manager
+
+    @staticmethod
+    def _to_minutes(hhmm):
+        h, m = map(int, hhmm.split(":"))
+        return h * 60 + m
+
+    def has_conflict(self, facility_id, booking_date, start_time, end_time, ignore_booking_id=None):
+        """Prevents double-booking: checks for overlapping approved/pending bookings."""
+        rows = self.db.conn.execute(
+            """
+            SELECT * FROM bookings
+            WHERE facility_id=? AND booking_date=? AND status IN ('Pending','Approved')
+            """,
+            (facility_id, booking_date),
+        ).fetchall()
+        new_start, new_end = self._to_minutes(start_time), self._to_minutes(end_time)
+        for r in rows:
+            if ignore_booking_id and r["id"] == ignore_booking_id:
+                continue
+            existing_start = self._to_minutes(r["start_time"])
+            existing_end = self._to_minutes(r["end_time"])
+            if new_start < existing_end and existing_start < new_end:
+                return True
+        return False
+
+    def create_booking(self, facility_id, user_id, booking_date, start_time, end_time, purpose):
+        facility = self.fm.get_facility(facility_id)
+        if facility is None:
+            raise ValueError("Facility does not exist.")
+        if facility["condition"] in ("Under Maintenance", "Out of Service"):
+            raise ValueError(f"'{facility['name']}' is currently {facility['condition']} and cannot be booked.")
+        if self._to_minutes(end_time) <= self._to_minutes(start_time):
+            raise ValueError("End time must be after start time.")
+        if self.has_conflict(facility_id, booking_date, start_time, end_time):
+            raise ValueError("This facility is already booked for the selected time slot.")
+
+        cur = self.db.conn.execute(
+            """
+            INSERT INTO bookings (facility_id, user_id, booking_date, start_time, end_time,
+                                   purpose, status, created_at)
+            VALUES (?,?,?,?,?,?, 'Pending', ?)
+            """,
+            (facility_id, user_id, booking_date, start_time, end_time, purpose,
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        self.db.conn.commit()
+        return cur.lastrowid
+
+    def list_bookings(self, category=None, status=None, search_text=None):
+        query = """
+            SELECT b.*, f.name AS facility_name, f.category AS category, u.name AS user_name
+            FROM bookings b
+            JOIN facilities f ON f.id = b.facility_id
+            JOIN users u ON u.id = b.user_id
+            WHERE 1=1
+        """
+        params = []
+        if category and category != "All":
+            query += " AND f.category=?"
+            params.append(category)
+        if status and status != "All":
+            query += " AND b.status=?"
+            params.append(status)
+        if search_text:
+            query += " AND (f.name LIKE ? OR u.name LIKE ? OR b.purpose LIKE ?)"
+            like = f"%{search_text}%"
+            params += [like, like, like]
+        query += " ORDER BY b.booking_date DESC, b.start_time DESC"
+        return self.db.conn.execute(query, params).fetchall()
+
+    def get_booking(self, booking_id):
+        return self.db.conn.execute(
+            """
+            SELECT b.*, f.name AS facility_name, f.category AS category, u.name AS user_name
+            FROM bookings b
+            JOIN facilities f ON f.id = b.facility_id
+            JOIN users u ON u.id = b.user_id
+            WHERE b.id=?
+            """,
+            (booking_id,),
+        ).fetchone()
+
+    def update_status(self, booking_id, new_status):
+        self.db.conn.execute("UPDATE bookings SET status=? WHERE id=?", (new_status, booking_id))
+        self.db.conn.commit()
+
+    def reschedule(self, booking_id, booking_date, start_time, end_time):
+        booking = self.get_booking(booking_id)
+        if booking is None:
+            raise ValueError("Booking not found.")
+        if self.has_conflict(booking["facility_id"], booking_date, start_time, end_time,
+                              ignore_booking_id=booking_id):
+            raise ValueError("New time slot conflicts with an existing booking.")
+        self.db.conn.execute(
+            "UPDATE bookings SET booking_date=?, start_time=?, end_time=? WHERE id=?",
+            (booking_date, start_time, end_time, booking_id),
+        )
+        self.db.conn.commit()
+
+    def cancel_booking(self, booking_id):
+        self.update_status(booking_id, "Cancelled")
+
+    def upcoming_bookings(self, days_ahead=1):
+        """Extra feature: bookings starting within the next `days_ahead` day(s) -> for reminders."""
+        today = date.today()
+        limit = today + timedelta(days=days_ahead)
+        return self.db.conn.execute(
+            """
+            SELECT b.*, f.name AS facility_name, u.name AS user_name
+            FROM bookings b JOIN facilities f ON f.id=b.facility_id JOIN users u ON u.id=b.user_id
+            WHERE b.status='Approved' AND b.booking_date BETWEEN ? AND ?
+            ORDER BY b.booking_date, b.start_time
+            """,
+            (today.isoformat(), limit.isoformat()),
+        ).fetchall()
+
+
+# --------------------------------------------------------------------------
+# MAINTENANCE MANAGER (module e)
+# --------------------------------------------------------------------------
+class MaintenanceManager:
+    def __init__(self, db: Database, facility_manager: FacilityManager):
+        self.db = db
+        self.fm = facility_manager
+
+    def log_issue(self, facility_id, description, reported_by, log_date=None):
+        log_date = log_date or date.today().isoformat()
+        cur = self.db.conn.execute(
+            "INSERT INTO maintenance_logs (facility_id, log_date, description, status, reported_by) "
+            "VALUES (?,?,?, 'Reported', ?)",
+            (facility_id, log_date, description, reported_by),
+        )
+        self.db.conn.commit()
+        # Automatically flag facility as under maintenance
+        self.fm.set_condition(facility_id, "Under Maintenance")
+        return cur.lastrowid
+
+    def update_status(self, log_id, status):
+        self.db.conn.execute("UPDATE maintenance_logs SET status=? WHERE id=?", (status, log_id))
+        self.db.conn.commit()
+        if status == "Resolved":
+            row = self.db.conn.execute(
+                "SELECT facility_id FROM maintenance_logs WHERE id=?", (log_id,)
+            ).fetchone()
+            if row:
+                self.fm.set_condition(row["facility_id"], "Good")
+
+    def list_logs(self, facility_id=None, status=None):
+        query = """
+            SELECT m.*, f.name AS facility_name FROM maintenance_logs m
+            JOIN facilities f ON f.id = m.facility_id WHERE 1=1
+        """
+        params = []
+        if facility_id:
+            query += " AND m.facility_id=?"
+            params.append(facility_id)
+        if status and status != "All":
+            query += " AND m.status=?"
+            params.append(status)
+        query += " ORDER BY m.log_date DESC"
+        return self.db.conn.execute(query, params).fetchall()
+
+
+# --------------------------------------------------------------------------
+# USAGE MANAGER (module e - usage logs / check-in-check-out)
+# --------------------------------------------------------------------------
+class UsageManager:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def check_in(self, facility_id, booking_id=None, notes=""):
+        cur = self.db.conn.execute(
+            "INSERT INTO usage_logs (facility_id, booking_id, check_in, notes) VALUES (?,?,?,?)",
+            (facility_id, booking_id, datetime.now().isoformat(timespec="seconds"), notes),
+        )
+        self.db.conn.commit()
+        return cur.lastrowid
+
+    def check_out(self, usage_log_id):
+        self.db.conn.execute(
+            "UPDATE usage_logs SET check_out=? WHERE id=?",
+            (datetime.now().isoformat(timespec="seconds"), usage_log_id),
+        )
+        self.db.conn.commit()
+
+    def list_logs(self, facility_id=None):
+        query = """
+            SELECT u.*, f.name AS facility_name FROM usage_logs u
+            JOIN facilities f ON f.id = u.facility_id WHERE 1=1
+        """
+        params = []
+        if facility_id:
+            query += " AND u.facility_id=?"
+            params.append(facility_id)
+        query += " ORDER BY u.check_in DESC"
+        return self.db.conn.execute(query, params).fetchall()
+
+
+# --------------------------------------------------------------------------
+# AUTH MANAGER - admin-only login gate for the whole application
+# --------------------------------------------------------------------------
+class AuthManager:
+    """
+    Handles admin accounts and login verification. Passwords are never
+    stored in plain text: each account gets a random salt and the password
+    is hashed with PBKDF2-HMAC-SHA256 (100,000 iterations) before storage.
+    A default admin account is seeded on first run so the app is usable
+    out of the box; the sign-in screen shows those default credentials
+    so whoever sets the app up can log in and (ideally) change them.
+    """
+
+    DEFAULT_USERNAME = "admin"
+    DEFAULT_PASSWORD = "admin123"
+    _ITERATIONS = 100_000
+
+    def __init__(self, db: Database):
+        self.db = db
+        self._seed_default_admin()
+
+    @classmethod
+    def _hash(cls, password: str, salt_hex: str) -> str:
+        return hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), cls._ITERATIONS
+        ).hex()
+
+    def _seed_default_admin(self):
+        cur = self.db.conn.execute("SELECT COUNT(*) AS c FROM admins")
+        if cur.fetchone()["c"] == 0:
+            self.create_admin(self.DEFAULT_USERNAME, self.DEFAULT_PASSWORD)
+
+    def create_admin(self, username, password):
+        salt = secrets.token_hex(16)
+        pw_hash = self._hash(password, salt)
+        self.db.conn.execute(
+            "INSERT INTO admins (username, salt, password_hash, created_at) VALUES (?,?,?,?)",
+            (username, salt, pw_hash, datetime.now().isoformat(timespec="seconds")),
+        )
+        self.db.conn.commit()
+
+    def verify_login(self, username, password):
+        row = self.db.conn.execute(
+            "SELECT * FROM admins WHERE username=?", (username,)
+        ).fetchone()
+        if row is None:
+            return False
+        return self._hash(password, row["salt"]) == row["password_hash"]
+
+    def change_password(self, username, new_password):
+        salt = secrets.token_hex(16)
+        pw_hash = self._hash(new_password, salt)
+        self.db.conn.execute(
+            "UPDATE admins SET salt=?, password_hash=? WHERE username=?",
+            (salt, pw_hash, username),
+        )
+        self.db.conn.commit()
+
+    def list_admins(self):
+        return self.db.conn.execute(
+            "SELECT id, username, created_at FROM admins ORDER BY username"
+        ).fetchall()
