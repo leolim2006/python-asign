@@ -19,7 +19,7 @@ module-level `get_barcode_image()` / `barcode_path_for()` functions just
 delegate to it, so existing call sites (`barcode_gen.get_barcode_image(n)`)
 keep working unchanged.
 """
-
+#lll
 import os
 import hashlib
 from PIL import Image, ImageDraw, ImageFont
