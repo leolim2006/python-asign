@@ -25,6 +25,7 @@ STUDENT_ID_RE = re.compile(r"^\d{2}[A-Z]{3}\d{5}$")
 EXPIRY_DATE_RE = re.compile(r"^\d{2}-\d{2}-\d{4}$")
 # Barcode number printed under the barcode: digits only
 BARCODE_NUMBER_RE = re.compile(r"^\d{6,14}$")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 
 # --------------------------------------------------------------------------
@@ -68,10 +69,10 @@ class Database:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('Student','Faculty','Staff','Admin')),
-                email TEXT,
-                student_id TEXT,
-                expiry_date TEXT,
-                barcode_number TEXT
+                email TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                expiry_date TEXT NOT NULL,
+                barcode_number TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS facilities (
@@ -79,8 +80,8 @@ class Database:
                 name TEXT NOT NULL,
                 category TEXT NOT NULL CHECK(category IN ('Room','Sports','Equipment')),
                 type TEXT NOT NULL,
-                capacity INTEGER DEFAULT 0,
-                location TEXT,
+                capacity INTEGER NOT NULL DEFAULT 0,
+                location TEXT NOT NULL,
                 condition TEXT NOT NULL DEFAULT 'Good'
                     CHECK(condition IN ('Good','Fair','Under Maintenance','Out of Service')),
                 status TEXT NOT NULL DEFAULT 'Available'
@@ -94,7 +95,7 @@ class Database:
                 booking_date TEXT NOT NULL,
                 start_time TEXT NOT NULL,
                 end_time TEXT NOT NULL,
-                purpose TEXT,
+                purpose TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'Pending'
                     CHECK(status IN ('Pending','Approved','Cancelled','Completed')),
                 created_at TEXT NOT NULL
@@ -104,10 +105,10 @@ class Database:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 facility_id INTEGER NOT NULL REFERENCES facilities(id) ON DELETE CASCADE,
                 log_date TEXT NOT NULL,
-                description TEXT,
+                description TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'Reported'
                     CHECK(status IN ('Reported','In Progress','Resolved')),
-                reported_by TEXT
+                reported_by TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS usage_logs (
@@ -136,11 +137,12 @@ class Database:
         cur.execute("SELECT COUNT(*) AS c FROM users")
         if cur.fetchone()["c"] == 0:
             cur.executemany(
-                "INSERT INTO users (name, role, email) VALUES (?,?,?)",
+                "INSERT INTO users (name, role, email, student_id, expiry_date, barcode_number) "
+                "VALUES (?,?,?,?,?,?)",
                 [
-                    ("Leo Tan", "Student", "leo@uni.edu"),
-                    ("Dr. Aisha Rahman", "Faculty", "aisha@uni.edu"),
-                    ("Facilities Office", "Admin", "facilities@uni.edu"),
+                    ("Leo Tan", "Student", "leo@uni.edu", "23WMR12345", "31-12-2026", "100001"),
+                    ("Dr. Aisha Rahman", "Faculty", "aisha@uni.edu", "24FAC12345", "31-12-2026", "100002"),
+                    ("Facilities Office", "Admin", "facilities@uni.edu", "24ADM12345", "31-12-2026", "100003"),
                 ],
             )
         cur.execute("SELECT COUNT(*) AS c FROM facilities")
@@ -213,6 +215,44 @@ class UserManager:
         """Digits only, matching what the printed barcode encodes."""
         return bool(BARCODE_NUMBER_RE.match((barcode_number or "").strip()))
 
+    @staticmethod
+    def validate_email(email):
+        """Basic email format check, e.g. name@example.com."""
+        return bool(EMAIL_RE.match((email or "").strip()))
+
+    def _clean_and_validate_user(self, fields):
+        cleaned = {
+            "name": (fields.get("name") or "").strip(),
+            "role": (fields.get("role") or "").strip(),
+            "email": (fields.get("email") or "").strip(),
+            "student_id": (fields.get("student_id") or "").strip().upper(),
+            "expiry_date": (fields.get("expiry_date") or "").strip(),
+            "barcode_number": (fields.get("barcode_number") or "").strip(),
+        }
+        labels = {
+            "name": "Name",
+            "role": "Role",
+            "email": "Email",
+            "student_id": "Student ID",
+            "expiry_date": "Expiry date",
+            "barcode_number": "Barcode number",
+        }
+        missing = [label for key, label in labels.items() if not cleaned[key]]
+        if missing:
+            raise ValueError("Please fill in: " + ", ".join(missing) + ".")
+        if cleaned["role"] not in ("Student", "Faculty", "Staff", "Admin"):
+            raise ValueError("Role must be Student, Faculty, Staff, or Admin.")
+        if not self.validate_email(cleaned["email"]):
+            raise ValueError("Email must be valid, e.g. student@example.com.")
+        if not self.validate_student_id(cleaned["student_id"]):
+            raise ValueError("Student ID must be 2 digits + 3 capital letters + 5 digits, "
+                              "e.g. 23WMR12345.")
+        if not self.validate_expiry_date(cleaned["expiry_date"]):
+            raise ValueError("Expiry date must be a valid DD-MM-YYYY date, e.g. 31-12-2026.")
+        if not self.validate_barcode_number(cleaned["barcode_number"]):
+            raise ValueError("Barcode number must be 6-14 digits.")
+        return cleaned
+
     def _assert_unique_student_id(self, student_id, ignore_user_id=None):
         if not student_id:
             return
@@ -250,26 +290,23 @@ class UserManager:
 
     # ---- writes ------------------------------------------------------------
     def add_user(self, name, role, email="", student_id="", expiry_date="", barcode_number=""):
-        name = (name or "").strip()
-        student_id = (student_id or "").strip().upper()
-        expiry_date = (expiry_date or "").strip()
-        barcode_number = (barcode_number or "").strip()
-
-        if not name:
-            raise ValueError("Name is required.")
-        if student_id and not self.validate_student_id(student_id):
-            raise ValueError("Student ID must be 2 digits + 3 capital letters + 5 digits, "
-                              "e.g. 23WMR12345.")
-        if expiry_date and not self.validate_expiry_date(expiry_date):
-            raise ValueError("Expiry date must be a valid DD-MM-YYYY date, e.g. 00-00-0000.")
-        if barcode_number and not self.validate_barcode_number(barcode_number):
-            raise ValueError("Barcode number must be 6-14 digits.")
-        self._assert_unique_student_id(student_id)
+        cleaned = self._clean_and_validate_user({
+            "name": name,
+            "role": role,
+            "email": email,
+            "student_id": student_id,
+            "expiry_date": expiry_date,
+            "barcode_number": barcode_number,
+        })
+        self._assert_unique_student_id(cleaned["student_id"])
 
         cur = self.db.conn.execute(
             "INSERT INTO users (name, role, email, student_id, expiry_date, barcode_number) "
             "VALUES (?,?,?,?,?,?)",
-            (name, role, email, student_id or None, expiry_date or None, barcode_number or None),
+            (
+                cleaned["name"], cleaned["role"], cleaned["email"], cleaned["student_id"],
+                cleaned["expiry_date"], cleaned["barcode_number"],
+            ),
         )
         self.db.conn.commit()
         return cur.lastrowid
@@ -277,19 +314,18 @@ class UserManager:
     def update_user(self, user_id, **fields):
         if not fields:
             return
-        if "student_id" in fields and fields["student_id"]:
-            fields["student_id"] = fields["student_id"].strip().upper()
-            if not self.validate_student_id(fields["student_id"]):
-                raise ValueError("Student ID must be 2 digits + 3 capital letters + 5 digits, "
-                                  "e.g. 23WMR12345.")
-            self._assert_unique_student_id(fields["student_id"], ignore_user_id=user_id)
-        if "expiry_date" in fields and fields["expiry_date"] and not self.validate_expiry_date(fields["expiry_date"]):
-            raise ValueError("Expiry date must be a valid DD-MM-YYYY date, e.g. 00-00-0000.")
-        if "barcode_number" in fields and fields["barcode_number"] and not self.validate_barcode_number(fields["barcode_number"]):
-            raise ValueError("Barcode number must be 6-14 digits.")
+        current = self.get_user(user_id)
+        if current is None:
+            raise ValueError("User not found.")
+        merged = {key: current[key] for key in (
+            "name", "role", "email", "student_id", "expiry_date", "barcode_number"
+        )}
+        merged.update(fields)
+        cleaned = self._clean_and_validate_user(merged)
+        self._assert_unique_student_id(cleaned["student_id"], ignore_user_id=user_id)
 
-        cols = ", ".join(f"{k}=?" for k in fields)
-        vals = list(fields.values()) + [user_id]
+        cols = ", ".join(f"{k}=?" for k in cleaned)
+        vals = list(cleaned.values()) + [user_id]
         self.db.conn.execute(f"UPDATE users SET {cols} WHERE id=?", vals)
         self.db.conn.commit()
 
@@ -318,6 +354,13 @@ class FacilityManager:
         ).fetchone()
 
     def add_facility(self, name, category, ftype, capacity, location, condition="Good"):
+        name = (name or "").strip()
+        category = (category or "").strip()
+        ftype = (ftype or "").strip()
+        location = (location or "").strip()
+        condition = (condition or "").strip()
+        if not all((name, category, ftype, location, condition)):
+            raise ValueError("Name, category, type, location, and condition are required.")
         cur = self.db.conn.execute(
             "INSERT INTO facilities (name, category, type, capacity, location, condition, status) "
             "VALUES (?,?,?,?,?,?, 'Available')",
@@ -395,6 +438,12 @@ class BookingManager:
         return False
 
     def create_booking(self, facility_id, user_id, booking_date, start_time, end_time, purpose):
+        booking_date = (booking_date or "").strip()
+        start_time = (start_time or "").strip()
+        end_time = (end_time or "").strip()
+        purpose = (purpose or "").strip()
+        if not all((facility_id, user_id, booking_date, start_time, end_time, purpose)):
+            raise ValueError("Facility, requester, date, start time, end time, and purpose are required.")
         facility = self.fm.get_facility(facility_id)
         if facility is None:
             raise ValueError("Facility does not exist.")
@@ -456,6 +505,11 @@ class BookingManager:
         self.db.conn.commit()
 
     def reschedule(self, booking_id, booking_date, start_time, end_time):
+        booking_date = (booking_date or "").strip()
+        start_time = (start_time or "").strip()
+        end_time = (end_time or "").strip()
+        if not all((booking_date, start_time, end_time)):
+            raise ValueError("New date, start time, and end time are required.")
         booking = self.get_booking(booking_id)
         if booking is None:
             raise ValueError("Booking not found.")
@@ -495,6 +549,10 @@ class MaintenanceManager:
         self.fm = facility_manager
 
     def log_issue(self, facility_id, description, reported_by, log_date=None):
+        description = (description or "").strip()
+        reported_by = (reported_by or "").strip()
+        if not facility_id or not description or not reported_by:
+            raise ValueError("Facility, description, and reporter are required.")
         log_date = log_date or date.today().isoformat()
         cur = self.db.conn.execute(
             "INSERT INTO maintenance_logs (facility_id, log_date, description, status, reported_by) "

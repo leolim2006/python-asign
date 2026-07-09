@@ -348,13 +348,20 @@ class BookingTab(BaseTab):
     def submit_booking(self):
         fac_label = self.facility_cb.get()
         user_label = self.user_cb.get()
-        if not fac_label or not user_label:
-            messagebox.showwarning("Missing info", "Please choose a facility and a requester.")
+        booking_date = self.date_entry.get().strip()
+        start_time = self.start_entry.get().strip()
+        end_time = self.end_entry.get().strip()
+        purpose = self.purpose_entry.get().strip()
+        if not all((fac_label, user_label, booking_date, start_time, end_time, purpose)):
+            messagebox.showwarning(
+                "Missing info",
+                "Please fill in facility, requester, date, start time, end time, and purpose.",
+            )
             return
         details = (
             f"Facility: {fac_label}\nRequested by: {user_label}\n"
-            f"Date: {self.date_entry.get().strip()}\n"
-            f"Time: {self.start_entry.get().strip()} - {self.end_entry.get().strip()}\n\n"
+            f"Date: {booking_date}\n"
+            f"Time: {start_time} - {end_time}\n\n"
             "Submit this booking request?"
         )
         if not confirm("Confirm Booking Request", details):
@@ -363,10 +370,10 @@ class BookingTab(BaseTab):
             self.app.booking_mgr.create_booking(
                 self._facilities[fac_label],
                 self._users[user_label],
-                self.date_entry.get().strip(),
-                self.start_entry.get().strip(),
-                self.end_entry.get().strip(),
-                self.purpose_entry.get().strip(),
+                booking_date,
+                start_time,
+                end_time,
+                purpose,
             )
             messagebox.showinfo("Success", "Booking request submitted (status: Pending).")
             self.purpose_entry.delete(0, "end")
@@ -545,8 +552,9 @@ class FacilityTab(BaseTab):
     def add_facility(self):
         name = self.name_entry.get().strip()
         ftype = self.type_entry.get().strip()
-        if not name or not ftype:
-            messagebox.showwarning("Missing info", "Name and Type are required.")
+        location = self.loc_entry.get().strip()
+        if not name or not ftype or not location:
+            messagebox.showwarning("Missing info", "Name, Type, and Location are required.")
             return
         try:
             cap = int(self.cap_entry.get().strip() or 0)
@@ -557,9 +565,13 @@ class FacilityTab(BaseTab):
                    f"capacity {cap}, at {self.loc_entry.get().strip() or 'Unassigned'}?")
         if not confirm("Confirm Add Facility", summary):
             return
-        self.app.facility_mgr.add_facility(
-            name, self.cat_cb.get(), ftype, cap, self.loc_entry.get().strip(), self.cond_cb.get()
-        )
+        try:
+            self.app.facility_mgr.add_facility(
+                name, self.cat_cb.get(), ftype, cap, location, self.cond_cb.get()
+            )
+        except ValueError as exc:
+            messagebox.showerror("Invalid data", str(exc))
+            return
         messagebox.showinfo("Added", f"Facility '{name}' added.")
         self.name_entry.delete(0, "end"); self.type_entry.delete(0, "end"); self.loc_entry.delete(0, "end")
         self.refresh()
@@ -744,6 +756,17 @@ class UserTab(BaseTab):
             barcode_number=self.barcode_entry.get().strip(),
         )
 
+    def _missing_user_fields(self, data):
+        labels = {
+            "name": "Name",
+            "role": "Role",
+            "email": "Email",
+            "student_id": "Student ID",
+            "expiry_date": "Expiry Date",
+            "barcode_number": "Barcode No.",
+        }
+        return [label for key, label in labels.items() if not data.get(key)]
+
     # ---- webcam scan -------------------------------------------------------
     def open_scanner(self):
         CameraScanDialog(self, on_result=self._apply_scan_result)
@@ -781,8 +804,12 @@ class UserTab(BaseTab):
 
     def add_user(self):
         data = self._collect_form()
-        if not data["name"]:
-            messagebox.showwarning("Missing info", "Name is required.")
+        missing = self._missing_user_fields(data)
+        if missing:
+            messagebox.showwarning("Missing info", "Please fill in: " + ", ".join(missing) + ".")
+            return
+        if not self.app.user_mgr.validate_email(data["email"]):
+            messagebox.showwarning("Invalid email", "Please enter a valid email address.")
             return
         if not confirm("Confirm Add User", f"Add new user '{data['name']}' ({data['role']})?"):
             return
@@ -800,8 +827,12 @@ class UserTab(BaseTab):
             messagebox.showwarning("No selection", "Select a user first.")
             return
         data = self._collect_form()
-        if not data["name"]:
-            messagebox.showwarning("Missing info", "Name is required.")
+        missing = self._missing_user_fields(data)
+        if missing:
+            messagebox.showwarning("Missing info", "Please fill in: " + ", ".join(missing) + ".")
+            return
+        if not self.app.user_mgr.validate_email(data["email"]):
+            messagebox.showwarning("Invalid email", "Please enter a valid email address.")
             return
         if not confirm("Confirm Update", f"Update record for '{data['name']}'?"):
             return
@@ -918,18 +949,23 @@ class MaintenanceTab(BaseTab):
 
     def log_issue(self):
         label = self.facility_cb.get()
-        if not label:
-            messagebox.showwarning("Missing", "Choose a facility.")
-            return
         desc = self.desc_entry.get().strip()
-        reporter = self.reporter_entry.get().strip() or "Anonymous"
+        reporter = self.reporter_entry.get().strip()
+        if not label or not desc or not reporter:
+            messagebox.showwarning("Missing", "Please fill in facility, reporter, and description.")
+            return
         if not confirm("Confirm Maintenance Log",
                        f"Log a maintenance issue for '{label}'?\n\n"
-                       f"Description: {desc or '(none)'}\nReported by: {reporter}\n\n"
+                       f"Description: {desc}\nReported by: {reporter}\n\n"
                        "This will mark the facility as 'Under Maintenance'."):
             return
-        self.app.maintenance_mgr.log_issue(self._facilities[label], desc, reporter)
+        try:
+            self.app.maintenance_mgr.log_issue(self._facilities[label], desc, reporter)
+        except ValueError as exc:
+            messagebox.showerror("Invalid data", str(exc))
+            return
         self.desc_entry.delete(0, "end")
+        self.reporter_entry.delete(0, "end")
         self.refresh()
         self.app.refresh_all_booking_tabs()
         self.app.facility_tab.refresh()
