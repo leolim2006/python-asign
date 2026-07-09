@@ -16,9 +16,10 @@ Modules implemented (tabs):
 Visual layer: theme.py (colours/ttk styles), widgets.py (image carousel,
 row-hover highlight, confirmation prompts), assets.py (procedurally
 generated facility photo-cards used by the carousel).
+
+
+
 """
-
-
 
 
 
