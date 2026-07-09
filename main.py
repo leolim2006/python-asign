@@ -29,6 +29,7 @@ import csv
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import date
+from pathlib import Path
 
 from database import (
     Database, UserManager, FacilityManager, BookingManager,
@@ -41,6 +42,11 @@ from id_scanner import CameraScanDialog
 from widgets import ImageCarousel, attach_row_hover, restripe, confirm, StatCard, NavItem, shadow_wrap, page_header
 
 APP_TITLE = "University Facilities Booking App"
+BASE_DIR = Path(__file__).resolve().parent
+LOGO_CANDIDATES = (
+    BASE_DIR / "Logo Picture" / "logo.png",
+    BASE_DIR / "Logo Picture" / "Logo.png.png",
+)
 
 
 # ==========================================================================
@@ -100,6 +106,35 @@ def enable_sort(tree):
             text=col,
             command=lambda c=col: sort_treeview(tree, c, False)
         )    
+
+def load_logo_image(size):
+    for path in LOGO_CANDIDATES:
+        if path.exists():
+            try:
+                from PIL import Image, ImageTk
+                image = Image.open(path).resize((size, size), Image.LANCZOS)
+                return ImageTk.PhotoImage(image)
+            except Exception:
+                try:
+                    return tk.PhotoImage(file=str(path))
+                except Exception:
+                    return None
+    return None
+
+
+def logo_widget(master, size, bg):
+    photo = load_logo_image(size)
+    if photo:
+        label = tk.Label(master, image=photo, bg=bg, width=size, height=size)
+        label.image = photo
+        return label
+
+    logo = tk.Canvas(master, width=size, height=size, highlightthickness=0, bg=bg)
+    logo.create_rectangle(0, 0, size, size, fill=theme.PRIMARY, outline="")
+    logo.create_text(size // 2, size // 2, text="UF", fill="white",
+                     font=(theme.FONT_FAMILY, max(10, size // 3), "bold"))
+    return logo
+
 
 def facility_caption(f):
     return f"{f['name']}  ({f['type']}, {f['location'] or 'Unassigned'})"
@@ -1100,10 +1135,8 @@ class LoginWindow(tk.Tk):
         wrap = tk.Frame(card, bg=theme.SURFACE)
         wrap.pack(padx=44, pady=40)
 
-        logo = tk.Canvas(wrap, width=64, height=64, highlightthickness=0, bg=theme.SURFACE)
+        logo = logo_widget(wrap, 64, theme.SURFACE)
         logo.pack(pady=(0, 14))
-        logo.create_rectangle(0, 0, 64, 64, fill=theme.PRIMARY, outline="")
-        logo.create_text(32, 32, text="UF", fill="white", font=(theme.FONT_FAMILY, 20, "bold"))
 
         tk.Label(wrap, text="Facilities Hub", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 16, "bold")).pack()
@@ -1241,10 +1274,8 @@ class FacilityBookingApp(tk.Tk):
 
         brand = tk.Frame(sidebar, bg=theme.SIDEBAR_BG)
         brand.pack(fill="x", padx=18, pady=(22, 18))
-        logo = tk.Canvas(brand, width=38, height=38, highlightthickness=0, bg=theme.SIDEBAR_BG)
+        logo = logo_widget(brand, 38, theme.SIDEBAR_BG)
         logo.pack(side="left")
-        logo.create_rectangle(0, 0, 38, 38, fill=theme.SIDEBAR_ACCENT, outline="")
-        logo.create_text(19, 19, text="UF", fill="white", font=(theme.FONT_FAMILY, 12, "bold"))
         text_box = tk.Frame(brand, bg=theme.SIDEBAR_BG)
         text_box.pack(side="left", padx=(10, 0))
         tk.Label(text_box, text="Facilities Hub", bg=theme.SIDEBAR_BG, fg="white",
