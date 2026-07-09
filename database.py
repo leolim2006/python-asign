@@ -40,6 +40,7 @@ class Database:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self._create_tables()
         self._migrate_users_table()
+        self._migrate_facilities_table()
         self._seed_data()
 
     # ---- schema -----------------------------------------------------
@@ -59,6 +60,13 @@ class Database:
         # TABLE); uniqueness for a filled-in student_id is instead enforced
         # in UserManager.add_user/update_user before the write happens.
         cur.execute("CREATE INDEX IF NOT EXISTS idx_users_student_id ON users(student_id)")
+        self.conn.commit()
+
+    def _migrate_facilities_table(self):
+        cur = self.conn.cursor()
+        existing_cols = {row["name"] for row in cur.execute("PRAGMA table_info(facilities)").fetchall()}
+        if "image_path" not in existing_cols:
+            cur.execute("ALTER TABLE facilities ADD COLUMN image_path TEXT")
         self.conn.commit()
 
     def _create_tables(self):
@@ -85,7 +93,8 @@ class Database:
                 condition TEXT NOT NULL DEFAULT 'Good'
                     CHECK(condition IN ('Good','Fair','Under Maintenance','Out of Service')),
                 status TEXT NOT NULL DEFAULT 'Available'
-                    CHECK(status IN ('Available','Booked','Maintenance'))
+                    CHECK(status IN ('Available','Booked','Maintenance')),
+                image_path TEXT
             );
 
             CREATE TABLE IF NOT EXISTS bookings (
@@ -148,19 +157,19 @@ class Database:
         cur.execute("SELECT COUNT(*) AS c FROM facilities")
         if cur.fetchone()["c"] == 0:
             cur.executemany(
-                "INSERT INTO facilities (name, category, type, capacity, location, condition, status) "
-                "VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO facilities (name, category, type, capacity, location, condition, status, image_path) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 [
-                    ("LR-101", "Room", "Lecture Hall", 120, "Block A", "Good", "Available"),
-                    ("Classroom 3B", "Room", "Classroom", 40, "Block B", "Good", "Available"),
-                    ("Comp Lab 2", "Room", "Lab", 30, "Block C", "Good", "Available"),
-                    ("Main Gym", "Sports", "Gym", 60, "Sports Complex", "Good", "Available"),
-                    ("Badminton Court 1", "Sports", "Court", 4, "Sports Complex", "Good", "Available"),
-                    ("Swimming Pool", "Sports", "Pool", 50, "Sports Complex", "Fair", "Available"),
-                    ("Field A", "Sports", "Field", 22, "Outdoor Grounds", "Good", "Available"),
-                    ("Projector #1", "Equipment", "Projector", 1, "AV Store", "Good", "Available"),
-                    ("Laptop Set (x10)", "Equipment", "Laptop", 10, "IT Store", "Good", "Available"),
-                    ("Oscilloscope", "Equipment", "Lab Instrument", 1, "Electronics Lab", "Good", "Available"),
+                    ("LR-101", "Room", "Lecture Hall", 120, "Block A", "Good", "Available", None),
+                    ("Classroom 3B", "Room", "Classroom", 40, "Block B", "Good", "Available", None),
+                    ("Comp Lab 2", "Room", "Lab", 30, "Block C", "Good", "Available", None),
+                    ("Main Gym", "Sports", "Gym", 60, "Sports Complex", "Good", "Available", None),
+                    ("Badminton Court 1", "Sports", "Court", 4, "Sports Complex", "Good", "Available", None),
+                    ("Swimming Pool", "Sports", "Pool", 50, "Sports Complex", "Fair", "Available", None),
+                    ("Field A", "Sports", "Field", 22, "Outdoor Grounds", "Good", "Available", None),
+                    ("Projector #1", "Equipment", "Projector", 1, "AV Store", "Good", "Available", None),
+                    ("Laptop Set (x10)", "Equipment", "Laptop", 10, "IT Store", "Good", "Available", None),
+                    ("Oscilloscope", "Equipment", "Lab Instrument", 1, "Electronics Lab", "Good", "Available", None),
                 ],
             )
         self.conn.commit()
@@ -362,8 +371,8 @@ class FacilityManager:
         if not all((name, category, ftype, location, condition)):
             raise ValueError("Name, category, type, location, and condition are required.")
         cur = self.db.conn.execute(
-            "INSERT INTO facilities (name, category, type, capacity, location, condition, status) "
-            "VALUES (?,?,?,?,?,?, 'Available')",
+            "INSERT INTO facilities (name, category, type, capacity, location, condition, status, image_path) "
+            "VALUES (?,?,?,?,?,?, 'Available', NULL)",
             (name, category, ftype, capacity, location, condition),
         )
         self.db.conn.commit()

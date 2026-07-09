@@ -22,7 +22,7 @@ elsewhere in the app (`assets.get_facility_card(f)`) keep working unchanged.
 import os
 import math
 import hashlib
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 
 class FacilityCardRenderer:
@@ -52,7 +52,9 @@ class FacilityCardRenderer:
         self.base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
         self.assets_dir = os.path.join(self.base_dir, "assets")
         self.cards_dir = os.path.join(self.assets_dir, "cards")
+        self.uploads_dir = os.path.join(self.assets_dir, "facility_uploads")
         os.makedirs(self.cards_dir, exist_ok=True)
+        os.makedirs(self.uploads_dir, exist_ok=True)
 
         # Dispatch table built here (rather than at class-definition time)
         # so it can bind to `self` and reach instance state if ever needed.
@@ -262,6 +264,22 @@ class FacilityCardRenderer:
     def card_path_for(self, facility):
         return os.path.join(self.cards_dir, f"facility_{facility['id']}_{self._cache_key(facility)}.png")
 
+    def _resolve_uploaded_path(self, facility):
+        image_path = facility["image_path"] if "image_path" in facility.keys() else None
+        if not image_path:
+            return None
+        path = image_path if os.path.isabs(image_path) else os.path.join(self.base_dir, image_path)
+        return path if os.path.exists(path) else None
+
+    def save_facility_image(self, facility_id, source_path):
+        dest_name = f"facility_{facility_id}.png"
+        dest_path = os.path.join(self.uploads_dir, dest_name)
+        with Image.open(source_path) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = ImageOps.fit(img, self.CARD_SIZE, method=Image.LANCZOS)
+            img.save(dest_path, "PNG")
+        return os.path.relpath(dest_path, self.base_dir)
+
     # ---- public API -----------------------------------------------------
     def get_facility_card(self, facility, size=None, force=False):
         """
@@ -269,6 +287,9 @@ class FacilityCardRenderer:
         generating (and caching) it first if needed.
         """
         size = size or self.CARD_SIZE
+        uploaded_path = self._resolve_uploaded_path(facility)
+        if uploaded_path:
+            return uploaded_path
         path = self.card_path_for(facility)
         if not force and os.path.exists(path):
             return path
@@ -367,6 +388,7 @@ _renderer = FacilityCardRenderer()
 CARD_SIZE = _renderer.CARD_SIZE
 ASSETS_DIR = _renderer.assets_dir
 CARDS_DIR = _renderer.cards_dir
+UPLOADS_DIR = _renderer.uploads_dir
 
 
 def card_path_for(facility):
@@ -379,3 +401,7 @@ def get_facility_card(facility, size=CARD_SIZE, force=False):
 
 def get_placeholder_card(size=CARD_SIZE, message="No facilities to display"):
     return _renderer.get_placeholder_card(size=size, message=message)
+
+
+def save_facility_image(facility_id, source_path):
+    return _renderer.save_facility_image(facility_id, source_path)

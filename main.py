@@ -445,6 +445,7 @@ class BookingTab(BaseTab):
 # ==========================================================================
 class FacilityTab(BaseTab):
     def _build_ui(self):
+        self._selected_facility_id = None
         self._page_header("Facility & Resource Management",
                            "Add, update, and retire rooms, sports venues and equipment.")
 
@@ -463,6 +464,10 @@ class FacilityTab(BaseTab):
         self.carousel = ImageCarousel(right, width=280, height=140, autoplay_ms=0,
                                        on_select=self._select_from_carousel)
         self.carousel.pack()
+        self.image_status_label = tk.Label(right, text="No facility selected", bg=theme.SURFACE,
+                                           fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 8),
+                                           wraplength=260, justify="left")
+        self.image_status_label.pack(anchor="w", pady=(8, 0))
 
         form = ttk.LabelFrame(left, text="Add / Update Facility Master Record",
                                style="Card.TLabelframe", padding=12)
@@ -500,8 +505,10 @@ class FacilityTab(BaseTab):
         btns.grid(row=2, column=0, columnspan=6, pady=8)
         ttk.Button(btns, text="Add New Facility", style="Primary.TButton",
                    command=self.add_facility).pack(side="left", padx=4)
-        ttk.Button(btns, text="Update Selected Condition", style="Neutral.TButton",
-                   command=self.update_condition).pack(side="left", padx=4)
+        ttk.Button(btns, text="Update Selected Details", style="Neutral.TButton",
+                   command=self.update_selected_facility).pack(side="left", padx=4)
+        ttk.Button(btns, text="Upload Picture", style="Success.TButton",
+                   command=self.upload_picture).pack(side="left", padx=4)
         ttk.Button(btns, text="Delete Selected", style="Danger.TButton",
                    command=self.delete_facility).pack(side="left", padx=4)
 
@@ -521,9 +528,25 @@ class FacilityTab(BaseTab):
         if not sel:
             return
         f = self.app.facility_mgr.get_facility(int(sel[0]))
+        if f is None:
+            return
+        self._selected_facility_id = f["id"]
+        self._fill_form(f)
+        image_path = f["image_path"] if "image_path" in f.keys() else ""
+        self.image_status_label.configure(
+            text="Custom picture uploaded" if image_path else "Using generated preview"
+        )
         self.cond_cb.set(f["condition"])
         if f["id"] in self._id_to_slide:
             self.carousel.go_to(self._id_to_slide[f["id"]])
+
+    def _fill_form(self, facility):
+        self.name_entry.delete(0, "end"); self.name_entry.insert(0, facility["name"])
+        self.cat_cb.set(facility["category"])
+        self.type_entry.delete(0, "end"); self.type_entry.insert(0, facility["type"])
+        self.cap_entry.delete(0, "end"); self.cap_entry.insert(0, str(facility["capacity"]))
+        self.loc_entry.delete(0, "end"); self.loc_entry.insert(0, facility["location"])
+        self.cond_cb.set(facility["condition"])
 
     def _select_from_carousel(self, index):
         if index < len(self._slide_ids):
@@ -578,18 +601,69 @@ class FacilityTab(BaseTab):
         self.app.refresh_all_booking_tabs()
         self.app.refresh_dashboard()
 
-    def update_condition(self):
+    def update_selected_facility(self):
         sel = self.tree.selection()
         if not sel:
             messagebox.showwarning("No selection", "Select a facility first.")
             return
         f = self.app.facility_mgr.get_facility(int(sel[0]))
-        new_cond = self.cond_cb.get()
-        if not confirm("Confirm Condition Update",
-                       f"Set '{f['name']}' condition to '{new_cond}'?"):
+        name = self.name_entry.get().strip()
+        category = self.cat_cb.get().strip()
+        ftype = self.type_entry.get().strip()
+        location = self.loc_entry.get().strip()
+        condition = self.cond_cb.get().strip()
+        if not all((name, category, ftype, location, condition)):
+            messagebox.showwarning("Missing info", "Name, category, type, location, and condition are required.")
             return
-        self.app.facility_mgr.set_condition(int(sel[0]), new_cond)
+        try:
+            cap = int(self.cap_entry.get().strip())
+        except ValueError:
+            messagebox.showerror("Invalid", "Capacity must be a number.")
+            return
+        if not confirm("Confirm Facility Update", f"Update details for '{f['name']}'?"):
+            return
+        status = "Maintenance" if condition in ("Under Maintenance", "Out of Service") else "Available"
+        self.app.facility_mgr.update_facility(
+            int(sel[0]),
+            name=name,
+            category=category,
+            type=ftype,
+            capacity=cap,
+            location=location,
+            condition=condition,
+            status=status,
+        )
         self.refresh()
+        self.tree.selection_set(sel[0])
+        self.tree.see(sel[0])
+        self.app.refresh_all_booking_tabs()
+        self.app.refresh_dashboard()
+
+    def upload_picture(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("No selection", "Select a facility or resource first.")
+            return
+        f = self.app.facility_mgr.get_facility(int(sel[0]))
+        path = filedialog.askopenfilename(
+            title=f"Choose picture for {f['name']}",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.bmp *.gif"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            saved_path = assets.save_facility_image(f["id"], path)
+            self.app.facility_mgr.update_facility(f["id"], image_path=saved_path)
+        except Exception as exc:
+            messagebox.showerror("Upload failed", str(exc))
+            return
+        messagebox.showinfo("Picture uploaded", f"Picture updated for '{f['name']}'.")
+        self.refresh()
+        self.tree.selection_set(f["id"])
+        self.tree.see(f["id"])
         self.app.refresh_all_booking_tabs()
         self.app.refresh_dashboard()
 
