@@ -20,7 +20,7 @@ generated facility photo-cards used by the carousel).
 
 
 
-#try again
+
 
 
 import csv
