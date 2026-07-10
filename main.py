@@ -39,7 +39,7 @@ import theme
 import assets
 import barcode_gen
 from id_scanner import CameraScanDialog
-from widgets import ImageCarousel, attach_row_hover, restripe, confirm, StatCard, NavItem, shadow_wrap, page_header
+from widgets import ImageCarousel, attach_row_hover, restripe, confirm, StatCard, NavItem, shadow_wrap, page_header, DateEntry, ThemeToggle
 
 APP_TITLE = "University Facilities Booking App"
 BASE_DIR = Path(__file__).resolve().parent
@@ -230,8 +230,8 @@ class BookingTab(BaseTab):
         self.user_cb = ttk.Combobox(form, state="readonly", width=22)
         self.user_cb.grid(row=0, column=3, padx=4, pady=5)
 
-        ttk.Label(form, text="Date (YYYY-MM-DD):").grid(row=1, column=0, sticky="w", padx=4, pady=5)
-        self.date_entry = ttk.Entry(form, width=15)
+        ttk.Label(form, text="Date:").grid(row=1, column=0, sticky="w", padx=4, pady=5)
+        self.date_entry = DateEntry(form, order="ymd", width=12)
         self.date_entry.insert(0, date.today().isoformat())
         self.date_entry.grid(row=1, column=1, sticky="w", padx=4, pady=5)
 
@@ -402,7 +402,11 @@ class BookingTab(BaseTab):
                        f"Are you sure you want to {verb} the booking for "
                        f"'{facility}' requested by {requester}?", danger=danger):
             return
-        self.app.booking_mgr.update_status(bid, new_status)
+        try:
+            self.app.booking_mgr.update_status(bid, new_status)
+        except ValueError as exc:
+            messagebox.showerror("Booking error", str(exc))
+            return
         self.refresh()
         self.app.refresh_dashboard()
 
@@ -415,8 +419,10 @@ class BookingTab(BaseTab):
         win.configure(bg=theme.BG)
         win.resizable(False, False)
         pad = dict(padx=10, pady=6)
-        ttk.Label(win, text="New date (YYYY-MM-DD):").grid(row=0, column=0, sticky="w", **pad)
-        d = ttk.Entry(win); d.insert(0, date.today().isoformat()); d.grid(row=0, column=1, **pad)
+        ttk.Label(win, text="New date:").grid(row=0, column=0, sticky="w", **pad)
+        d = DateEntry(win, order="ymd", width=12)
+        d.insert(0, date.today().isoformat())
+        d.grid(row=0, column=1, **pad)
         ttk.Label(win, text="New start (HH:MM):").grid(row=1, column=0, sticky="w", **pad)
         s = ttk.Entry(win); s.insert(0, "09:00"); s.grid(row=1, column=1, **pad)
         ttk.Label(win, text="New end (HH:MM):").grid(row=2, column=0, sticky="w", **pad)
@@ -738,7 +744,7 @@ class UserTab(BaseTab):
             row=1, column=1, padx=(4, 0), pady=(24, 0), sticky="w")
 
         ttk.Label(form, text="Expiry Date:").grid(row=1, column=2, padx=4, pady=5, sticky="w")
-        self.expiry_entry = ttk.Entry(form, width=14)
+        self.expiry_entry = DateEntry(form, order="dmy", width=11)
         self.expiry_entry.grid(row=1, column=3, padx=4, pady=5, sticky="w")
         ttk.Label(form, text="format: DD-MM-YYYY", style="Muted.TLabel").grid(
             row=1, column=3, padx=(4, 0), pady=(24, 0), sticky="w")
@@ -1242,25 +1248,41 @@ class LoginWindow(tk.Tk):
 
         card_shadow, card = shadow_wrap(center)
         card_shadow.pack(padx=10, pady=10)
-        wrap = tk.Frame(card, bg=theme.SURFACE)
-        wrap.pack(padx=44, pady=40)
+        card.pack_propagate(False)
+        card.configure(width=860, height=540)
 
-        logo = logo_widget(wrap, 64, theme.SURFACE)
-        logo.pack(pady=(0, 14))
+        row = tk.Frame(card, bg=theme.SURFACE)
+        row.pack(fill="both", expand=True)
 
-        tk.Label(wrap, text="Facilities Hub", bg=theme.SURFACE, fg=theme.TEXT,
-                 font=(theme.FONT_FAMILY, 16, "bold")).pack()
-        tk.Label(wrap, text="Administrator sign-in required", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
-                 font=(theme.FONT_FAMILY, 9)).pack(pady=(2, 22))
+        # ---- left: gradient brand panel (baked-in title/tagline image) ----
+        from PIL import Image, ImageTk
+        panel_size = (340, 540)
+        panel_path = assets.get_brand_panel(panel_size, title="Facilities Hub",
+                                             subtitle="Book smarter. Manage better.")
+        self._brand_photo = ImageTk.PhotoImage(Image.open(panel_path))
+        brand = tk.Label(row, image=self._brand_photo, bd=0)
+        brand.pack(side="left", fill="y")
 
-        tk.Label(wrap, text="Username", bg=theme.SURFACE, fg=theme.TEXT,
+        # ---- right: sign-in form ----
+        wrap = tk.Frame(row, bg=theme.SURFACE, width=520)
+        wrap.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(wrap, bg=theme.SURFACE)
+        inner.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(inner, text="Welcome back", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 18, "bold")).pack(anchor="w")
+        tk.Label(inner, text="Sign in with your administrator account to continue.",
+                 bg=theme.SURFACE, fg=theme.MUTED_TEXT, wraplength=320, justify="left",
+                 font=(theme.FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 26))
+
+        tk.Label(inner, text="Username", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
-        self.username_entry = ttk.Entry(wrap, width=30)
+        self.username_entry = ttk.Entry(inner, width=30)
         self.username_entry.pack(pady=(3, 14), fill="x")
 
-        tk.Label(wrap, text="Password", bg=theme.SURFACE, fg=theme.TEXT,
+        tk.Label(inner, text="Password", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
-        pw_row = tk.Frame(wrap, bg=theme.SURFACE)
+        pw_row = tk.Frame(inner, bg=theme.SURFACE)
         pw_row.pack(fill="x", pady=(3, 4))
         self.password_entry = ttk.Entry(pw_row, show="\u2022")
         self.password_entry.pack(side="left", fill="x", expand=True)
@@ -1269,14 +1291,14 @@ class LoginWindow(tk.Tk):
                                       command=self._toggle_pw)
         self.toggle_btn.pack(side="left", padx=(6, 0))
 
-        self.error_label = tk.Label(wrap, text="", bg=theme.SURFACE, fg=theme.DANGER,
+        self.error_label = tk.Label(inner, text="", bg=theme.SURFACE, fg=theme.DANGER,
                                      font=(theme.FONT_FAMILY, 9), wraplength=280, justify="left")
         self.error_label.pack(anchor="w", pady=(6, 12))
 
-        ttk.Button(wrap, text="Sign In", style="Primary.TButton",
+        ttk.Button(inner, text="Sign In", style="Primary.TButton",
                    command=self._attempt_login).pack(fill="x")
 
-        tk.Label(wrap, text=f"Default admin login: {AuthManager.DEFAULT_USERNAME} / "
+        tk.Label(inner, text=f"Default admin login: {AuthManager.DEFAULT_USERNAME} / "
                              f"{AuthManager.DEFAULT_PASSWORD}",
                  bg=theme.SURFACE, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 8)).pack(pady=(18, 0))
 
@@ -1326,6 +1348,7 @@ class FacilityBookingApp(tk.Tk):
 
         self.current_admin = current_admin
         self.logout_requested = False
+        self._current_tab_key = "dashboard"
 
         theme.apply_theme(self)
 
@@ -1336,6 +1359,17 @@ class FacilityBookingApp(tk.Tk):
         self.maintenance_mgr = MaintenanceManager(self.db, self.facility_mgr)
         self.usage_mgr = UsageManager(self.db)
 
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---- (re)builds the whole window body -------------------------------
+    def _build_ui(self):
+        """Builds the sidebar + topbar + tabs. Called once at startup and
+        again after a light/dark mode switch, since plain tk widgets bake
+        their colours in at creation time and can't just be recoloured."""
+        for child in self.winfo_children():
+            child.destroy()
+
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(1, weight=1)
 
@@ -1343,11 +1377,13 @@ class FacilityBookingApp(tk.Tk):
 
         content_outer = tk.Frame(self, bg=theme.BG)
         content_outer.grid(row=0, column=1, sticky="nsew")
-        content_outer.grid_rowconfigure(0, weight=1)
+        content_outer.grid_rowconfigure(1, weight=1)
         content_outer.grid_columnconfigure(0, weight=1)
 
+        self._build_topbar(content_outer)
+
         self.content = tk.Frame(content_outer, bg=theme.BG)
-        self.content.grid(row=0, column=0, sticky="nsew", padx=24, pady=20)
+        self.content.grid(row=1, column=0, sticky="nsew", padx=24, pady=(10, 20))
         self.content.grid_rowconfigure(0, weight=1)
         self.content.grid_columnconfigure(0, weight=1)
 
@@ -1374,8 +1410,32 @@ class FacilityBookingApp(tk.Tk):
         for frame in self._tabs.values():
             frame.grid(row=0, column=0, sticky="nsew")
 
-        self.show_tab("dashboard")
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.show_tab(self._current_tab_key)
+
+    def _build_topbar(self, parent):
+        """Thin bar above the page content holding the light/dark switch,
+        top-right."""
+        topbar = tk.Frame(parent, bg=theme.BG)
+        topbar.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
+
+        right = tk.Frame(topbar, bg=theme.BG)
+        right.pack(side="right")
+
+        is_dark = theme.AppTheme.MODE == "dark"
+        self._theme_label = tk.Label(
+            right, text="Dark Mode" if is_dark else "Light Mode",
+            bg=theme.BG, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 9, "bold"))
+        self._theme_label.pack(side="left", padx=(0, 8))
+
+        self.theme_toggle = ThemeToggle(right, is_dark=is_dark, container_bg=theme.BG,
+                                         command=self._on_theme_toggle)
+        self.theme_toggle.pack(side="left")
+
+        return topbar
+
+    def _on_theme_toggle(self, is_dark):
+        theme.set_mode("dark" if is_dark else "light", root=self)
+        self._build_ui()
 
     def _build_sidebar(self):
         sidebar = tk.Frame(self, bg=theme.SIDEBAR_BG, width=220)
@@ -1425,6 +1485,7 @@ class FacilityBookingApp(tk.Tk):
         logout_lbl.bind("<Leave>", lambda e: logout_lbl.configure(fg=theme.SIDEBAR_ACCENT))
 
     def show_tab(self, key):
+        self._current_tab_key = key
         for k, item in self._nav_items.items():
             item.set_active(k == key)
         frame = self._tabs[key]

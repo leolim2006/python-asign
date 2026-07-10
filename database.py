@@ -427,6 +427,27 @@ class BookingManager:
         h, m = map(int, hhmm.split(":"))
         return h * 60 + m
 
+    @staticmethod
+    def _parse_expiry_date(expiry_date):
+        return datetime.strptime((expiry_date or "").strip(), "%d-%m-%Y").date()
+
+    def _assert_user_card_active(self, user_id):
+        user = self.db.conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        if user is None:
+            raise ValueError("Requester does not exist.")
+        try:
+            expiry_date = self._parse_expiry_date(user["expiry_date"])
+        except ValueError:
+            raise ValueError(
+                f"{user['name']}'s student ID expiry date is invalid. "
+                "Please update their ID details before booking or borrowing."
+            )
+        if expiry_date < date.today():
+            raise ValueError(
+                f"{user['name']}'s student ID expired on {user['expiry_date']}. "
+                "Please renew or update their ID before booking or borrowing."
+            )
+
     def has_conflict(self, facility_id, booking_date, start_time, end_time, ignore_booking_id=None):
         """Prevents double-booking: checks for overlapping approved/pending bookings."""
         rows = self.db.conn.execute(
@@ -453,6 +474,7 @@ class BookingManager:
         purpose = (purpose or "").strip()
         if not all((facility_id, user_id, booking_date, start_time, end_time, purpose)):
             raise ValueError("Facility, requester, date, start time, end time, and purpose are required.")
+        self._assert_user_card_active(user_id)
         facility = self.fm.get_facility(facility_id)
         if facility is None:
             raise ValueError("Facility does not exist.")
@@ -510,6 +532,11 @@ class BookingManager:
         ).fetchone()
 
     def update_status(self, booking_id, new_status):
+        if new_status == "Approved":
+            booking = self.get_booking(booking_id)
+            if booking is None:
+                raise ValueError("Booking not found.")
+            self._assert_user_card_active(booking["user_id"])
         self.db.conn.execute("UPDATE bookings SET status=? WHERE id=?", (new_status, booking_id))
         self.db.conn.commit()
 
@@ -522,6 +549,7 @@ class BookingManager:
         booking = self.get_booking(booking_id)
         if booking is None:
             raise ValueError("Booking not found.")
+        self._assert_user_card_active(booking["user_id"])
         if self.has_conflict(booking["facility_id"], booking_date, start_time, end_time,
                               ignore_booking_id=booking_id):
             raise ValueError("New time slot conflicts with an existing booking.")

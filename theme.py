@@ -14,72 +14,160 @@ For backward compatibility with existing call sites elsewhere in the app
 (`theme.BG`, `theme.apply_theme(root)`, `theme.style_treeview_tags(tree)`,
 etc.), the module still exposes the same names at the top level - they're
 just thin references to `AppTheme` now rather than independent globals.
+
+--------------------------------------------------------------------------
+Light / dark mode
+--------------------------------------------------------------------------
+Two full palettes are defined below (`LIGHT` and `DARK`). `AppTheme` starts
+out on the light palette. Call `theme.set_mode("dark")` (or
+`theme.toggle_mode()`) to swap every colour attribute over, refresh the
+ttk styles on a given Tk root, and update the module-level names so any
+code that reads `theme.BG` etc. picks up the new colours immediately.
+
+Because plain `tk.Frame`/`tk.Label` widgets bake their colours in as literal
+strings at creation time, switching modes only repaints *new* widgets
+correctly - existing widgets on screen need to be rebuilt for the change to
+show. The app handles that by rebuilding its UI after a mode switch; this
+module is only responsible for holding/swapping the palette itself.
 """
 
 from tkinter import ttk
 
 
+# ==========================================================================
+# Palettes
+# ==========================================================================
+# Sidebar / shadow colours are intentionally the same in both modes - the
+# sidebar is a fixed dark "shell" regardless of whether the main content
+# area is in light or dark mode.
+_SIDEBAR_SHARED = {
+    "SIDEBAR_BG": "#15162e",
+    "SIDEBAR_BG_ACTIVE": "#23244a",
+    "SIDEBAR_BG_HOVER": "#1c1d3c",
+    "SIDEBAR_TEXT": "#e9eafa",
+    "SIDEBAR_TEXT_ACTIVE": "#ffffff",
+    "SIDEBAR_TEXT_MUTED": "#8b8ec2",
+    "SIDEBAR_ACCENT": "#8b7bff",
+}
+
+# Status/condition badge colours and stat-tile accents also stay the same
+# across modes - they're saturated enough to read fine on both surfaces.
+_ACCENTS_SHARED = {
+    "STATUS_COLORS": {
+        "Pending": "#f79009",
+        "Approved": "#12b76a",
+        "Cancelled": "#f04438",
+        "Completed": "#98a2b3",
+    },
+    "CONDITION_COLORS": {
+        "Good": "#12b76a",
+        "Fair": "#f79009",
+        "Under Maintenance": "#e04f16",
+        "Out of Service": "#b42318",
+    },
+    "STAT_ACCENTS": ["#5b5fef", "#12b76a", "#f79009", "#0891b2", "#d6409f"],
+}
+
+
+LIGHT = {
+    "BG": "#f2f3fa",
+    "SURFACE": "#ffffff",
+    "BORDER": "#e5e7f2",
+    "TEXT": "#191b2b",
+    "MUTED_TEXT": "#6c7089",
+
+    "PRIMARY": "#5b5fef",
+    "PRIMARY_HOVER": "#4b4fe0",
+    "PRIMARY_PRESSED": "#3d40c9",
+    "PRIMARY_SOFT": "#eef0ff",
+
+    "SUCCESS": "#12b76a",
+    "SUCCESS_HOVER": "#0e9c5a",
+
+    "DANGER": "#f04438",
+    "DANGER_HOVER": "#d92d20",
+
+    "NEUTRAL": "#f0f1f8",
+    "NEUTRAL_HOVER": "#e2e4f3",
+
+    "ROW_ALT": "#f8f9fd",
+    "ROW_HOVER": "#eef0ff",
+    "ROW_SELECT": "#dfe2ff",
+
+    "SHADOW": "#d5d8ea",
+    **_SIDEBAR_SHARED,
+    **_ACCENTS_SHARED,
+}
+
+DARK = {
+    "BG": "#14152a",
+    "SURFACE": "#1e1f3b",
+    "BORDER": "#4c4f80",
+    "TEXT": "#eef0ff",
+    "MUTED_TEXT": "#a0a3c9",
+
+    "PRIMARY": "#7b7fff",
+    "PRIMARY_HOVER": "#9093ff",
+    "PRIMARY_PRESSED": "#6266e6",
+    "PRIMARY_SOFT": "#2a2c56",
+
+    "SUCCESS": "#2fd88a",
+    "SUCCESS_HOVER": "#26c07b",
+
+    "DANGER": "#ff6259",
+    "DANGER_HOVER": "#ff453b",
+
+    "NEUTRAL": "#282a4e",
+    "NEUTRAL_HOVER": "#33355e",
+
+    "ROW_ALT": "#1a1b36",
+    "ROW_HOVER": "#282a54",
+    "ROW_SELECT": "#3a3d70",
+
+    "SHADOW": "#0c0d1c",
+    **_SIDEBAR_SHARED,
+    **_ACCENTS_SHARED,
+}
+
+_PALETTE_KEYS = list(LIGHT.keys())
+
+
 class AppTheme:
     """Palette + ttk style configuration for the whole application."""
 
-    # ---- palette --------------------------------------------------------
-    BG = "#f4f6fb"
-    SURFACE = "#ffffff"
-    BORDER = "#e2e6ef"
-    TEXT = "#1f2430"
-    MUTED_TEXT = "#6b7280"
-
-    PRIMARY = "#4a63e8"
-    PRIMARY_HOVER = "#3950c9"
-    PRIMARY_PRESSED = "#2e40a3"
-
-    SUCCESS = "#1a9a5c"
-    SUCCESS_HOVER = "#158049"
-
-    DANGER = "#d64545"
-    DANGER_HOVER = "#b8362f"
-
-    NEUTRAL = "#eef0f6"
-    NEUTRAL_HOVER = "#dfe3ee"
-
-    ROW_ALT = "#f7f9fd"
-    ROW_HOVER = "#eaf0ff"
-    ROW_SELECT = "#dbe4ff"
-
-    # ---- sidebar / topbar (custom navigation shell) ------------------
-    SIDEBAR_BG = "#1c2036"
-    SIDEBAR_BG_ACTIVE = "#262b4a"
-    SIDEBAR_BG_HOVER = "#242844"
-    SIDEBAR_TEXT = "#e8eaf5"
-    SIDEBAR_TEXT_ACTIVE = "#ffffff"
-    SIDEBAR_TEXT_MUTED = "#8b90ab"
-    SIDEBAR_ACCENT = "#7b8cff"
-    SHADOW = "#c7ccdc"
-    TOPBAR_BG = SURFACE
-
-    STATUS_COLORS = {
-        "Pending": "#c9820a",
-        "Approved": "#1a9a5c",
-        "Cancelled": "#c1362e",
-        "Completed": "#5b6472",
-    }
-
-    CONDITION_COLORS = {
-        "Good": "#1a9a5c",
-        "Fair": "#c9820a",
-        "Under Maintenance": "#c1633a",
-        "Out of Service": "#96322f",
-    }
-
-    STAT_ACCENTS = ["#4a63e8", "#1a9a5c", "#c9820a", "#3aa0a3", "#c1633a"]
-
+    MODE = "light"
     FONT_FAMILY = "Segoe UI"
+    TOPBAR_BG = LIGHT["SURFACE"]
 
     def __init__(self, root=None):
         """Optionally applies the theme immediately if a Tk root is given."""
         self.style = None
         if root is not None:
             self.apply(root)
+
+    # ---- mode switching ---------------------------------------------------
+    @classmethod
+    def set_mode(cls, mode, root=None):
+        """Swap every palette attribute to `mode` ('light' or 'dark').
+
+        Also refreshes the module-level names (`theme.BG`, etc.) so any code
+        reading them directly sees the new colours right away. If `root` is
+        given, its ttk.Style is re-configured immediately as well - plain tk
+        widgets already on screen still need to be rebuilt by the caller."""
+        palette = DARK if mode == "dark" else LIGHT
+        for key, value in palette.items():
+            setattr(cls, key, value)
+        cls.MODE = "dark" if mode == "dark" else "light"
+        cls.TOPBAR_BG = cls.SURFACE
+        _sync_globals()
+        if root is not None:
+            cls.apply(root)
+        return cls.MODE
+
+    @classmethod
+    def toggle_mode(cls, root=None):
+        """Flip between light and dark, returning the new mode name."""
+        return cls.set_mode("light" if cls.MODE == "dark" else "dark", root=root)
 
     # ---- ttk style setup --------------------------------------------------
     @classmethod
@@ -92,6 +180,14 @@ class AppTheme:
         except Exception:
             pass
 
+        # The combobox drop-down list is a plain Tk Listbox, not a ttk
+        # widget, so it needs the option database rather than style.map.
+        root.option_add("*TCombobox*Listbox.background", cls.SURFACE)
+        root.option_add("*TCombobox*Listbox.foreground", cls.TEXT)
+        root.option_add("*TCombobox*Listbox.selectBackground", cls.PRIMARY)
+        root.option_add("*TCombobox*Listbox.selectForeground", "white")
+        root.option_add("*TCombobox*Listbox.font", (cls.FONT_FAMILY, 9))
+
         style.configure(".", background=cls.BG, foreground=cls.TEXT, font=(cls.FONT_FAMILY, 10))
         style.configure("TFrame", background=cls.BG)
         style.configure("Surface.TFrame", background=cls.SURFACE)
@@ -103,11 +199,12 @@ class AppTheme:
         style.configure("Muted.TLabel", background=cls.BG, foreground=cls.MUTED_TEXT,
                          font=(cls.FONT_FAMILY, 9))
         style.configure("Heading.TLabel", background=cls.BG, foreground=cls.TEXT,
-                         font=(cls.FONT_FAMILY, 18, "bold"))
+                         font=(cls.FONT_FAMILY, 19, "bold"))
         style.configure("SubHeading.TLabel", background=cls.BG, foreground=cls.TEXT,
                          font=(cls.FONT_FAMILY, 12, "bold"))
-        style.configure("Card.TLabelframe", background=cls.SURFACE, bordercolor=cls.BORDER)
-        style.configure("Card.TLabelframe.Label", background=cls.SURFACE, foreground=cls.TEXT,
+        style.configure("Card.TLabelframe", background=cls.SURFACE, bordercolor=cls.BORDER,
+                         borderwidth=1)
+        style.configure("Card.TLabelframe.Label", background=cls.SURFACE, foreground=cls.PRIMARY,
                          font=(cls.FONT_FAMILY, 10, "bold"))
         style.configure("OnCard.TLabel", background=cls.SURFACE, foreground=cls.TEXT)
         style.configure("OnCardHeading.TLabel", background=cls.SURFACE, foreground=cls.TEXT,
@@ -115,7 +212,7 @@ class AppTheme:
         style.configure("OnCardMuted.TLabel", background=cls.SURFACE, foreground=cls.MUTED_TEXT,
                          font=(cls.FONT_FAMILY, 9))
         style.configure("CardValue.TLabel", background=cls.SURFACE, foreground=cls.PRIMARY,
-                         font=(cls.FONT_FAMILY, 20, "bold"))
+                         font=(cls.FONT_FAMILY, 22, "bold"))
         style.configure("CardTitle.TLabel", background=cls.SURFACE, foreground=cls.MUTED_TEXT,
                          font=(cls.FONT_FAMILY, 9))
 
@@ -127,15 +224,31 @@ class AppTheme:
                   background=[("selected", cls.SURFACE), ("active", cls.NEUTRAL_HOVER)],
                   foreground=[("selected", cls.PRIMARY), ("active", cls.TEXT)])
 
-        # ---- generic entry / combobox ----
-        style.configure("TEntry", fieldbackground=cls.SURFACE, bordercolor=cls.BORDER,
-                         lightcolor=cls.BORDER, darkcolor=cls.BORDER, padding=5)
-        style.configure("TCombobox", fieldbackground=cls.SURFACE, bordercolor=cls.BORDER, padding=4)
+        # ---- generic entry / combobox, with a visible focus ring ----
+        # Fields keep the normal dark surface background - only the outline
+        # and the drop-down arrow use a brighter colour so they stay easy
+        # to see against a dark background.
+        style.configure("TEntry", fieldbackground=cls.SURFACE, foreground=cls.TEXT,
+                         bordercolor=cls.BORDER,
+                         lightcolor=cls.BORDER, darkcolor=cls.BORDER, padding=6,
+                         insertcolor=cls.TEXT)
+        style.map("TEntry",
+                  bordercolor=[("focus", cls.PRIMARY)],
+                  lightcolor=[("focus", cls.PRIMARY)],
+                  darkcolor=[("focus", cls.PRIMARY)])
+        style.configure("TCombobox", fieldbackground=cls.SURFACE, foreground=cls.TEXT,
+                         background=cls.SURFACE, bordercolor=cls.BORDER,
+                         arrowsize=13, padding=5, arrowcolor=cls.TEXT)
         style.map("TCombobox", fieldbackground=[("readonly", cls.SURFACE)],
-                  bordercolor=[("focus", cls.PRIMARY)])
+                  foreground=[("readonly", cls.TEXT)],
+                  bordercolor=[("focus", cls.PRIMARY)],
+                  selectbackground=[("readonly", cls.SURFACE)],
+                  selectforeground=[("readonly", cls.TEXT)],
+                  background=[("readonly", cls.SURFACE), ("active", cls.NEUTRAL_HOVER)],
+                  arrowcolor=[("disabled", cls.MUTED_TEXT), ("active", cls.PRIMARY)])
 
         # ---- buttons: base + semantic variants, each with a real hover state ----
-        style.configure("TButton", padding=(12, 7), font=(cls.FONT_FAMILY, 9, "bold"),
+        style.configure("TButton", padding=(14, 8), font=(cls.FONT_FAMILY, 9, "bold"),
                          borderwidth=0)
 
         style.configure("Primary.TButton", background=cls.PRIMARY, foreground="white")
@@ -145,33 +258,33 @@ class AppTheme:
 
         style.configure("Success.TButton", background=cls.SUCCESS, foreground="white")
         style.map("Success.TButton",
-                  background=[("pressed", "#0f6e3f"), ("active", cls.SUCCESS_HOVER)])
+                  background=[("pressed", "#0b8552"), ("active", cls.SUCCESS_HOVER)])
 
         style.configure("Danger.TButton", background=cls.DANGER, foreground="white")
         style.map("Danger.TButton",
-                  background=[("pressed", "#932b25"), ("active", cls.DANGER_HOVER)])
+                  background=[("pressed", "#b42318"), ("active", cls.DANGER_HOVER)])
 
         style.configure("Neutral.TButton", background=cls.NEUTRAL, foreground=cls.TEXT)
         style.map("Neutral.TButton",
-                  background=[("pressed", "#cfd4e2"), ("active", cls.NEUTRAL_HOVER)])
+                  background=[("pressed", cls.ROW_SELECT), ("active", cls.NEUTRAL_HOVER)])
 
         style.configure("Exit.TButton", background=cls.DANGER, foreground="white")
         style.map("Exit.TButton",
-                  background=[("pressed", "#932b25"), ("active", cls.DANGER_HOVER)])
+                  background=[("pressed", "#b42318"), ("active", cls.DANGER_HOVER)])
 
-        style.configure("Ghost.TButton", background=cls.BG, foreground=cls.PRIMARY, padding=(8, 5))
-        style.map("Ghost.TButton", background=[("active", cls.NEUTRAL_HOVER)])
+        style.configure("Ghost.TButton", background=cls.BG, foreground=cls.PRIMARY, padding=(9, 6))
+        style.map("Ghost.TButton", background=[("active", cls.PRIMARY_SOFT)])
 
         style.configure("Nav.TButton", background=cls.SURFACE, foreground=cls.PRIMARY,
                          font=(cls.FONT_FAMILY, 14, "bold"), padding=(10, 4))
-        style.map("Nav.TButton", background=[("active", cls.NEUTRAL_HOVER)])
+        style.map("Nav.TButton", background=[("active", cls.PRIMARY_SOFT)])
 
-        # ---- treeview ----
+        # ---- treeview: taller rows and a calmer header for a less cramped grid ----
         style.configure("Treeview", background=cls.SURFACE, fieldbackground=cls.SURFACE,
-                         foreground=cls.TEXT, rowheight=26, borderwidth=0,
+                         foreground=cls.TEXT, rowheight=30, borderwidth=0,
                          font=(cls.FONT_FAMILY, 9))
         style.configure("Treeview.Heading", background=cls.NEUTRAL, foreground=cls.TEXT,
-                         font=(cls.FONT_FAMILY, 9, "bold"), padding=(6, 6), relief="flat")
+                         font=(cls.FONT_FAMILY, 9, "bold"), padding=(8, 8), relief="flat")
         style.map("Treeview.Heading", background=[("active", cls.NEUTRAL_HOVER)])
         style.map("Treeview",
                   background=[("selected", cls.ROW_SELECT)],
@@ -196,6 +309,11 @@ class AppTheme:
                                 font=(cls.FONT_FAMILY, 9, "bold"))
 
 
+# Seed AppTheme's class attributes with the light palette to start.
+for _k, _v in LIGHT.items():
+    setattr(AppTheme, _k, _v)
+
+
 # --------------------------------------------------------------------------
 # Backward-compatible module-level names.
 #
@@ -204,44 +322,34 @@ class AppTheme:
 # rewrite every one of those call sites, the module keeps exposing the same
 # names - they just delegate to `AppTheme` now instead of being independent
 # globals, so there is a single, real source of truth behind them.
+#
+# `_sync_globals()` re-copies AppTheme's current attributes onto these module
+# level names; it's called automatically whenever the mode changes.
 # --------------------------------------------------------------------------
-BG = AppTheme.BG
-SURFACE = AppTheme.SURFACE
-BORDER = AppTheme.BORDER
-TEXT = AppTheme.TEXT
-MUTED_TEXT = AppTheme.MUTED_TEXT
+def _sync_globals():
+    g = globals()
+    for key in _PALETTE_KEYS:
+        g[key] = getattr(AppTheme, key)
+    g["FONT_FAMILY"] = AppTheme.FONT_FAMILY
+    g["TOPBAR_BG"] = AppTheme.TOPBAR_BG
+    g["MODE"] = AppTheme.MODE
 
-PRIMARY = AppTheme.PRIMARY
-PRIMARY_HOVER = AppTheme.PRIMARY_HOVER
-PRIMARY_PRESSED = AppTheme.PRIMARY_PRESSED
 
-SUCCESS = AppTheme.SUCCESS
-SUCCESS_HOVER = AppTheme.SUCCESS_HOVER
-
-DANGER = AppTheme.DANGER
-DANGER_HOVER = AppTheme.DANGER_HOVER
-
-NEUTRAL = AppTheme.NEUTRAL
-NEUTRAL_HOVER = AppTheme.NEUTRAL_HOVER
-
-ROW_ALT = AppTheme.ROW_ALT
-ROW_HOVER = AppTheme.ROW_HOVER
-ROW_SELECT = AppTheme.ROW_SELECT
-
-SIDEBAR_BG = AppTheme.SIDEBAR_BG
-SIDEBAR_BG_ACTIVE = AppTheme.SIDEBAR_BG_ACTIVE
-SIDEBAR_BG_HOVER = AppTheme.SIDEBAR_BG_HOVER
-SIDEBAR_TEXT = AppTheme.SIDEBAR_TEXT
-SIDEBAR_TEXT_ACTIVE = AppTheme.SIDEBAR_TEXT_ACTIVE
-SIDEBAR_TEXT_MUTED = AppTheme.SIDEBAR_TEXT_MUTED
-SIDEBAR_ACCENT = AppTheme.SIDEBAR_ACCENT
-SHADOW = AppTheme.SHADOW
-TOPBAR_BG = AppTheme.TOPBAR_BG
-
-STATUS_COLORS = AppTheme.STATUS_COLORS
-CONDITION_COLORS = AppTheme.CONDITION_COLORS
-STAT_ACCENTS = AppTheme.STAT_ACCENTS
-FONT_FAMILY = AppTheme.FONT_FAMILY
+_sync_globals()
 
 apply_theme = AppTheme.apply
 style_treeview_tags = AppTheme.style_treeview_tags
+
+
+def set_mode(mode, root=None):
+    """Module-level convenience for `AppTheme.set_mode`."""
+    return AppTheme.set_mode(mode, root=root)
+
+
+def toggle_mode(root=None):
+    """Module-level convenience for `AppTheme.toggle_mode`."""
+    return AppTheme.toggle_mode(root=root)
+
+
+def is_dark():
+    return AppTheme.MODE == "dark"

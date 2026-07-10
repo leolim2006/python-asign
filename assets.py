@@ -255,6 +255,35 @@ class FacilityCardRenderer:
         r = min(x1 - x0, y1 - y0) * 0.22
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=self.ICON_WHITE, width=4)
 
+    def render_brand_panel(self, size, title="", subtitle="", seed=7):
+        """
+        A tall gradient panel (dark indigo, matching the sidebar) used as the
+        left-side brand panel on the login screen, with the title/subtitle
+        baked directly into the image so no separate overlay widgets are
+        needed on top of it.
+        """
+        path = os.path.join(self.assets_dir, f"brand_panel_{size[0]}x{size[1]}.png")
+        if os.path.exists(path):
+            return path
+        top, bottom = (18, 20, 42), (58, 48, 150)
+        img = self._gradient(size, top, bottom).convert("RGBA")
+        overlay = Image.new("RGBA", size, (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        self._soft_circles(odraw, size[0], size[1], seed)
+        img = Image.alpha_composite(img, overlay)
+        draw = ImageDraw.Draw(img)
+
+        w, h = size
+        if title:
+            title_font = self._font(30, bold=True)
+            draw.text((44, h * 0.62), title, font=title_font, fill=(255, 255, 255, 255))
+        if subtitle:
+            sub_font = self._font(14)
+            draw.text((46, h * 0.62 + 44), subtitle, font=sub_font, fill=(220, 222, 245, 230))
+
+        img.convert("RGB").save(path, "PNG")
+        return path
+
     # ---- card cache key -------------------------------------------------
     def _cache_key(self, facility):
         raw = "|".join(str(facility[k]) for k in
@@ -401,6 +430,10 @@ def get_facility_card(facility, size=CARD_SIZE, force=False):
 
 def get_placeholder_card(size=CARD_SIZE, message="No facilities to display"):
     return _renderer.get_placeholder_card(size=size, message=message)
+
+
+def get_brand_panel(size, title="", subtitle=""):
+    return _renderer.render_brand_panel(size, title=title, subtitle=subtitle)
 
 
 def save_facility_image(facility_id, source_path):
