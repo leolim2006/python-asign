@@ -408,11 +408,209 @@ class FacilityCardRenderer:
         return path
 
 
+class PersonCardRenderer:
+    """
+    Renders and caches 'people' imagery for the Manage Users directory and
+    profile screens - two flavours of the same underlying photo:
+
+      * avatar  - a square headshot-style image: the person's own uploaded
+                   photo if they have one, otherwise a procedurally drawn
+                   circle-on-gradient with their initials, colour-keyed off
+                   their name so the same person always gets the same colour.
+      * showcase card - a wide 2:1 card (same proportions as a facility
+                   card) combining that avatar with a name/role/status
+                   overlay, so the Manage Users tab can run a slideshow of
+                   the user directory the same way the Dashboard/Facility
+                   tabs do for facilities.
+    """
+
+    AVATAR_SIZE = (320, 320)
+    CARD_SIZE = (760, 380)  # matches FacilityCardRenderer.CARD_SIZE
+
+    ROLE_COLORS = {
+        "Student": ((66, 99, 235), (110, 150, 255)),
+        "Faculty": ((15, 148, 120), (52, 199, 165)),
+        "Staff":   ((235, 124, 32), (255, 170, 76)),
+        "Admin":   ((142, 68, 173), (186, 120, 219)),
+    }
+    DEFAULT_GRADIENT = ((90, 96, 110), (140, 146, 160))
+
+    def __init__(self, base_dir=None, font_helper=None, gradient_helper=None, soft_circles_helper=None):
+        self.base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
+        self.assets_dir = os.path.join(self.base_dir, "assets")
+        self.avatars_dir = os.path.join(self.assets_dir, "avatars")
+        self.cards_dir = os.path.join(self.assets_dir, "people_cards")
+        self.profile_pics_dir = os.path.join(self.assets_dir, "profile_pics")
+        for d in (self.avatars_dir, self.cards_dir, self.profile_pics_dir):
+            os.makedirs(d, exist_ok=True)
+        # Reuse FacilityCardRenderer's drawing helpers rather than duplicate
+        # them - passed in from the shared instance below.
+        self._font = font_helper
+        self._gradient = gradient_helper
+        self._soft_circles = soft_circles_helper
+
+    # ---- palette --------------------------------------------------------
+    def _color_pair_for(self, role, name):
+        if role in self.ROLE_COLORS:
+            return self.ROLE_COLORS[role]
+        return self.DEFAULT_GRADIENT
+
+    def _initials(self, name):
+        words = [w for w in (name or "").split() if w]
+        letters = "".join(w[0] for w in words[:2]).upper()
+        return letters or "?"
+
+    # ---- uploaded photo storage ------------------------------------------
+    def save_profile_photo(self, kind, key, source_path):
+        """
+        Crops the chosen image to a centered square and saves it under
+        assets/profile_pics/{kind}_{key}.png (kind is 'user' or 'admin',
+        key is the user id or admin username). Returns the saved path.
+        """
+        safe_key = "".join(ch if ch.isalnum() else "_" for ch in str(key))
+        dest_path = os.path.join(self.profile_pics_dir, f"{kind}_{safe_key}.png")
+        with Image.open(source_path) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            w, h = img.size
+            side = min(w, h)
+            left, top = (w - side) // 2, (h - side) // 2
+            img = img.crop((left, top, left + side, top + side))
+            img = img.resize(self.AVATAR_SIZE, Image.LANCZOS)
+            img.save(dest_path, "PNG")
+        return dest_path
+
+    # ---- generated placeholder avatar ------------------------------------
+    def _generated_avatar_path(self, kind, key, name):
+        safe_key = "".join(ch if ch.isalnum() else "_" for ch in str(key))
+        digest = hashlib.md5(f"{kind}:{key}:{name}".encode("utf-8")).hexdigest()[:10]
+        return os.path.join(self.avatars_dir, f"{kind}_{safe_key}_{digest}.png")
+
+    def get_avatar(self, kind, key, name, role=None, custom_path=None, force=False):
+        """
+        Returns a filesystem path to a square avatar image for this person:
+        their uploaded photo if `custom_path` points at one, otherwise a
+        cached, procedurally-generated initials-on-gradient avatar.
+        """
+        if custom_path:
+            resolved = custom_path if os.path.isabs(custom_path) else os.path.join(self.base_dir, custom_path)
+            if os.path.exists(resolved):
+                return resolved
+
+        path = self._generated_avatar_path(kind, key, name)
+        if not force and os.path.exists(path):
+            return path
+
+        size = self.AVATAR_SIZE
+        top, bottom = self._color_pair_for(role, name)
+        img = self._gradient(size, top, bottom).convert("RGBA") if self._gradient else \
+            Image.new("RGBA", size, top)
+        draw = ImageDraw.Draw(img)
+        if self._soft_circles:
+            overlay = Image.new("RGBA", size, (0, 0, 0, 0))
+            odraw = ImageDraw.Draw(overlay)
+            seed = int(hashlib.md5(f"{kind}{key}".encode()).hexdigest(), 16) % (2 ** 31)
+            self._soft_circles(odraw, size[0], size[1], seed)
+            img = Image.alpha_composite(img, overlay)
+            draw = ImageDraw.Draw(img)
+
+        initials = self._initials(name)
+        font = self._font(int(size[0] * 0.34), bold=True) if self._font else ImageFont.load_default()
+        tb = draw.textbbox((0, 0), initials, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        draw.text(((size[0] - tw) / 2 - tb[0], (size[1] - th) / 2 - tb[1]),
+                   initials, font=font, fill=(255, 255, 255, 235))
+        img.convert("RGB").save(path, "PNG")
+        return path
+
+    # ---- directory showcase card (for the Manage Users carousel) --------
+    def get_person_card(self, kind, key, name, role="", subtitle="", status="", custom_path=None, force=False):
+        """
+        Wide 2:1 'photo card' pairing an avatar with name/role/status text,
+        cached on disk - same idea as FacilityCardRenderer.get_facility_card,
+        so Manage Users can run a slideshow the same way Facility/Dashboard
+        tabs already do.
+        """
+        digest = hashlib.md5(f"{kind}:{key}:{name}:{role}:{subtitle}:{status}:{bool(custom_path)}"
+                              .encode("utf-8")).hexdigest()[:16]
+        safe_key = "".join(ch if ch.isalnum() else "_" for ch in str(key))
+        path = os.path.join(self.cards_dir, f"{kind}_{safe_key}_{digest}.png")
+        if not force and os.path.exists(path):
+            return path
+
+        for fname in os.listdir(self.cards_dir):
+            if fname.startswith(f"{kind}_{safe_key}_") and fname != os.path.basename(path):
+                try:
+                    os.remove(os.path.join(self.cards_dir, fname))
+                except OSError:
+                    pass
+
+        size = self.CARD_SIZE
+        top, bottom = self._color_pair_for(role, name)
+        img = self._gradient(size, top, bottom).convert("RGBA") if self._gradient else \
+            Image.new("RGBA", size, top)
+        overlay = Image.new("RGBA", size, (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        if self._soft_circles:
+            seed = int(hashlib.md5(f"{kind}{key}".encode()).hexdigest(), 16) % (2 ** 31)
+            self._soft_circles(odraw, size[0], size[1], seed)
+        img = Image.alpha_composite(img, overlay)
+
+        # avatar photo, inset on the right side of the card
+        avatar_path = self.get_avatar(kind, key, name, role=role, custom_path=custom_path)
+        av_size = int(size[1] * 0.66)
+        avatar_img = Image.open(avatar_path).convert("RGBA").resize((av_size, av_size), Image.LANCZOS)
+        mask = Image.new("L", (av_size, av_size), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, av_size, av_size], fill=255)
+        av_x, av_y = size[0] - av_size - 46, (size[1] - av_size) // 2
+        ring = Image.new("RGBA", size, (0, 0, 0, 0))
+        ImageDraw.Draw(ring).ellipse(
+            [av_x - 5, av_y - 5, av_x + av_size + 5, av_y + av_size + 5],
+            outline=(255, 255, 255, 220), width=5)
+        img = Image.alpha_composite(img, ring)
+        img.paste(avatar_img, (av_x, av_y), mask)
+
+        draw = ImageDraw.Draw(img)
+        w, h = size
+        if role:
+            chip_font = self._font(20, bold=True) if self._font else ImageFont.load_default()
+            chip_text = role.upper()
+            tb = draw.textbbox((0, 0), chip_text, font=chip_font)
+            chip_w = tb[2] - tb[0] + 28
+            chip_h = tb[3] - tb[1] + 14
+            chip_xy = [24, 22, 24 + chip_w, 22 + chip_h]
+            draw.rounded_rectangle(chip_xy, radius=chip_h / 2, fill=(255, 255, 255, 235))
+            draw.text((chip_xy[0] + 14, chip_xy[1] + 7 - tb[1]), chip_text, font=chip_font, fill=top)
+        if status:
+            badge_font = self._font(16, bold=True) if self._font else ImageFont.load_default()
+            status_color = (34, 160, 90) if "set" in status.lower() and "not" not in status.lower() \
+                else (196, 76, 36)
+            tb2 = draw.textbbox((0, 0), status, font=badge_font)
+            bw, bh = tb2[2] - tb2[0] + 22, tb2[3] - tb2[1] + 12
+            bxy = [24, h - 22 - bh, 24 + bw, h - 22]
+            draw.rounded_rectangle(bxy, radius=bh / 2, fill=(*status_color, 230))
+            draw.text((bxy[0] + 11, bxy[1] + 6 - tb2[1]), status, font=badge_font, fill=(255, 255, 255, 255))
+
+        name_font = self._font(34, bold=True) if self._font else ImageFont.load_default()
+        draw.text((26, h - int(h * 0.34)), name, font=name_font, fill=(255, 255, 255, 255))
+        if subtitle:
+            sub_font = self._font(17) if self._font else ImageFont.load_default()
+            draw.text((28, h - int(h * 0.34) + 44), subtitle, font=sub_font, fill=(235, 236, 240, 255))
+
+        img.convert("RGB").save(path, "PNG")
+        return path
+
+
 # --------------------------------------------------------------------------
 # Shared instance + backward-compatible module-level functions, so existing
 # call sites (`assets.get_facility_card(f)`) keep working unchanged.
 # --------------------------------------------------------------------------
 _renderer = FacilityCardRenderer()
+_person_renderer = PersonCardRenderer(
+    base_dir=_renderer.base_dir,
+    font_helper=_renderer._font,
+    gradient_helper=_renderer._gradient,
+    soft_circles_helper=_renderer._soft_circles,
+)
 
 CARD_SIZE = _renderer.CARD_SIZE
 ASSETS_DIR = _renderer.assets_dir
@@ -438,3 +636,19 @@ def get_brand_panel(size, title="", subtitle=""):
 
 def save_facility_image(facility_id, source_path):
     return _renderer.save_facility_image(facility_id, source_path)
+
+
+# ---- people: avatars, uploaded photos, directory showcase cards ---------
+def save_profile_photo(kind, key, source_path):
+    """kind is 'user' or 'admin'; key is the user id or admin username."""
+    return _person_renderer.save_profile_photo(kind, key, source_path)
+
+
+def get_avatar(kind, key, name, role=None, custom_path=None, force=False):
+    return _person_renderer.get_avatar(kind, key, name, role=role,
+                                        custom_path=custom_path, force=force)
+
+
+def get_person_card(kind, key, name, role="", subtitle="", status="", custom_path=None, force=False):
+    return _person_renderer.get_person_card(kind, key, name, role=role, subtitle=subtitle,
+                                             status=status, custom_path=custom_path, force=force)

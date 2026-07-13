@@ -41,6 +41,7 @@ class Database:
         self._create_tables()
         self._migrate_users_table()
         self._migrate_facilities_table()
+        self._migrate_admins_table()
         self._seed_data()
 
     # ---- schema -----------------------------------------------------
@@ -52,7 +53,8 @@ class Database:
         """
         cur = self.conn.cursor()
         existing_cols = {row["name"] for row in cur.execute("PRAGMA table_info(users)").fetchall()}
-        for col in ("student_id", "expiry_date", "barcode_number"):
+        for col in ("student_id", "expiry_date", "barcode_number",
+                    "password_hash", "salt", "profile_picture"):
             if col not in existing_cols:
                 cur.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
         self.conn.commit()
@@ -67,6 +69,15 @@ class Database:
         existing_cols = {row["name"] for row in cur.execute("PRAGMA table_info(facilities)").fetchall()}
         if "image_path" not in existing_cols:
             cur.execute("ALTER TABLE facilities ADD COLUMN image_path TEXT")
+        self.conn.commit()
+
+    def _migrate_admins_table(self):
+        """Adds a profile-picture column to `admins` so staff accounts can
+        have an avatar too, same as student/user records."""
+        cur = self.conn.cursor()
+        existing_cols = {row["name"] for row in cur.execute("PRAGMA table_info(admins)").fetchall()}
+        if "profile_picture" not in existing_cols:
+            cur.execute("ALTER TABLE admins ADD COLUMN profile_picture TEXT")
         self.conn.commit()
 
     def _create_tables(self):
@@ -340,6 +351,45 @@ class UserManager:
 
     def delete_user(self, user_id):
         self.db.conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+        self.db.conn.commit()
+
+    # ---- student self-service: password + profile picture ----------------
+    # Separate from AuthManager's `admins` table - these credentials let a
+    # user sign in to the *student portal* as themselves (see
+    # StudentAuthManager below), scoped to their own record only.
+    _ITERATIONS = 100_000
+
+    @classmethod
+    def _hash(cls, password: str, salt_hex: str) -> str:
+        return hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), cls._ITERATIONS
+        ).hex()
+
+    def has_password(self, user_id):
+        row = self.get_user(user_id)
+        return bool(row and row["password_hash"])
+
+    def set_password(self, user_id, new_password):
+        new_password = (new_password or "").strip()
+        if len(new_password) < 6:
+            raise ValueError("Password must be at least 6 characters.")
+        salt = secrets.token_hex(16)
+        pw_hash = self._hash(new_password, salt)
+        self.db.conn.execute(
+            "UPDATE users SET salt=?, password_hash=? WHERE id=?", (salt, pw_hash, user_id)
+        )
+        self.db.conn.commit()
+
+    def verify_password(self, user_id, password):
+        row = self.get_user(user_id)
+        if row is None or not row["password_hash"]:
+            return False
+        return self._hash(password or "", row["salt"]) == row["password_hash"]
+
+    def update_profile_picture(self, user_id, path):
+        self.db.conn.execute(
+            "UPDATE users SET profile_picture=? WHERE id=?", (path, user_id)
+        )
         self.db.conn.commit()
 
 
@@ -724,3 +774,61 @@ class AuthManager:
         return self.db.conn.execute(
             "SELECT id, username, created_at FROM admins ORDER BY username"
         ).fetchall()
+
+    def get_admin(self, username):
+        return self.db.conn.execute(
+            "SELECT * FROM admins WHERE username=?", (username,)
+        ).fetchone()
+
+    def update_profile_picture(self, username, path):
+        self.db.conn.execute(
+            "UPDATE admins SET profile_picture=? WHERE username=?", (path, username)
+        )
+        self.db.conn.commit()
+
+
+# --------------------------------------------------------------------------
+# STUDENT AUTH MANAGER - login gate for the student self-service portal
+# --------------------------------------------------------------------------
+class StudentAuthManager:
+    """
+    Handles sign-in for the student portal, kept separate from AuthManager
+    (which only ever gates the staff/admin app). Students sign in with
+    their Student ID + a password.
+
+    Existing student records were created by staff (manually or via card
+    scan) and never had a password set. Rather than require a separate
+    "activate your account" step, the *first* successful sign-in for a
+    Student ID with no password yet claims the account: whatever password
+    is entered becomes that student's password from then on, matching a
+    common self-service onboarding pattern.
+    """
+
+    def __init__(self, db: Database, user_manager: UserManager):
+        self.db = db
+        self.um = user_manager
+
+    def find_student(self, student_id):
+        user = self.um.find_by_student_id(student_id)
+        if user and user["role"] == "Student":
+            return user
+        return None
+
+    def needs_setup(self, student_id):
+        user = self.find_student(student_id)
+        return bool(user) and not self.um.has_password(user["id"])
+
+    def verify_login(self, student_id, password):
+        """Returns the user row on success, or None on failure. Claims an
+        unset password on first sign-in, as described above."""
+        user = self.find_student(student_id)
+        if user is None:
+            return None
+        if not self.um.has_password(user["id"]):
+            if len((password or "").strip()) < 6:
+                return None
+            self.um.set_password(user["id"], password)
+            return self.um.get_user(user["id"])
+        if self.um.verify_password(user["id"], password):
+            return user
+        return None

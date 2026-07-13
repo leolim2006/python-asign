@@ -25,6 +25,7 @@ generated facility photo-cards used by the carousel).
 
 
 
+import os
 import csv
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -33,7 +34,7 @@ from pathlib import Path
 
 from database import (
     Database, UserManager, FacilityManager, BookingManager,
-    MaintenanceManager, UsageManager, AuthManager,
+    MaintenanceManager, UsageManager, AuthManager, StudentAuthManager,
 )
 import theme
 import assets
@@ -689,19 +690,106 @@ class FacilityTab(BaseTab):
 
 
 # ==========================================================================
-# Manage Users tab - user directory + student ID card capture
+# Small modal: admin sets/resets a user's password directly. Passwords are
+# always hashed at rest (see UserManager.set_password) so there's no way to
+# *view* the current one - this dialog only ever writes a brand-new one.
+# ==========================================================================
+class SetPasswordDialog(tk.Toplevel):
+    def __init__(self, master, target_name, on_submit):
+        super().__init__(master)
+        self.title(f"Set Password - {target_name}")
+        self.configure(bg=theme.BG)
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+        self.on_submit = on_submit
+
+        pad = ttk.Frame(self, padding=18)
+        pad.pack(fill="both", expand=True)
+        ttk.Label(pad, text=f"New password for {target_name}",
+                  style="SubHeading.TLabel").pack(anchor="w")
+        ttk.Label(pad, text="At least 6 characters. This immediately replaces their "
+                            "current password - it can't be viewed afterwards, only reset again.",
+                  style="Muted.TLabel", wraplength=300, justify="left").pack(anchor="w", pady=(4, 14))
+
+        ttk.Label(pad, text="New Password:").pack(anchor="w")
+        self.new_entry = ttk.Entry(pad, show="\u2022", width=30)
+        self.new_entry.pack(anchor="w", pady=(2, 10))
+        self.new_entry.bind("<KeyRelease>", lambda e: self._live_check())
+
+        ttk.Label(pad, text="Confirm Password:").pack(anchor="w")
+        self.confirm_entry = ttk.Entry(pad, show="\u2022", width=30)
+        self.confirm_entry.pack(anchor="w", pady=(2, 4))
+        self.confirm_entry.bind("<KeyRelease>", lambda e: self._live_check())
+
+        self.status_lbl = ttk.Label(pad, text="", style="Muted.TLabel", wraplength=300, justify="left")
+        self.status_lbl.pack(anchor="w", pady=(4, 12))
+
+        btns = ttk.Frame(pad)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Save Password", style="Primary.TButton",
+                   command=self._submit).pack(side="right")
+        ttk.Button(btns, text="Cancel", style="Neutral.TButton",
+                   command=self.destroy).pack(side="right", padx=(0, 6))
+
+        self.new_entry.focus_set()
+        self.bind("<Return>", lambda e: self._submit())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _live_check(self):
+        """Updates the status line as the admin types, before Save is even
+        clicked - so a mismatch or too-short password is obvious right away
+        instead of only surfacing after submitting."""
+        new = self.new_entry.get()
+        conf = self.confirm_entry.get()
+        if not new and not conf:
+            self.status_lbl.configure(text="", foreground=theme.MUTED_TEXT)
+        elif len(new) < 6:
+            self.status_lbl.configure(text="Password must be at least 6 characters.",
+                                       foreground=theme.MUTED_TEXT)
+        elif not conf:
+            self.status_lbl.configure(text="Now confirm the password below.",
+                                       foreground=theme.MUTED_TEXT)
+        elif new != conf:
+            self.status_lbl.configure(text="\u2717 Passwords do not match.", foreground=theme.DANGER)
+        else:
+            self.status_lbl.configure(text="\u2713 Passwords match.", foreground=theme.SUCCESS)
+
+    def _submit(self):
+        new = self.new_entry.get()
+        conf = self.confirm_entry.get()
+        if new != conf:
+            self.status_lbl.configure(text="\u2717 Passwords do not match.", foreground=theme.DANGER)
+            return
+        try:
+            self.on_submit(new)
+        except ValueError as exc:
+            self.status_lbl.configure(text=str(exc), foreground=theme.DANGER)
+            return
+        self.destroy()
+
+
+# ==========================================================================
+# Manage Users tab - user directory, ID card capture, photos & passwords
 # ==========================================================================
 class UserTab(BaseTab):
+    AVATAR_SIZE = 100
+
     def __init__(self, master, app):
         self._selected_id = None
+        self._directory_slide_ids = []
+        self._directory_id_to_slide = {}
         super().__init__(master, app)
 
     def _build_ui(self):
         self._page_header("Manage Users",
-                           "Add and update user records, or scan a student ID card with your "
-                           "webcam to auto-fill the details.")
+                           "Add and update user records, scan a student ID card with your webcam, "
+                           "manage profile photos, and set or reset passwords.")
 
-        body = ttk.Frame(self)
+        content = ttk.Frame(self)
+        content.pack(fill="both", expand=True)
+
+        body = ttk.Frame(content)
         body.pack(fill="both", expand=True)
 
         left = ttk.Frame(body)
@@ -709,11 +797,38 @@ class UserTab(BaseTab):
 
         preview_outer, preview_card = shadow_wrap(body)
         preview_outer.pack(side="right", fill="y", padx=(14, 0))
-        right = tk.Frame(preview_card, bg=theme.SURFACE)
+        right = tk.Frame(preview_card, bg=theme.SURFACE, width=250)
         right.pack(fill="both", expand=True, padx=14, pady=14)
+
+        tk.Label(right, text="SELECTED USER", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                 font=(theme.FONT_FAMILY, 8, "bold")).pack(anchor="w")
+
+        self.avatar_canvas = tk.Canvas(right, width=self.AVATAR_SIZE, height=self.AVATAR_SIZE,
+                                        highlightthickness=0, bg=theme.NEUTRAL)
+        self.avatar_canvas.pack(pady=(8, 6))
+        self._avatar_photo = None
+
+        self.user_name_lbl = tk.Label(right, text="No user selected", bg=theme.SURFACE, fg=theme.TEXT,
+                                       font=(theme.FONT_FAMILY, 12, "bold"), wraplength=210, justify="center")
+        self.user_name_lbl.pack()
+        self.user_role_lbl = tk.Label(right, text="", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                                       font=(theme.FONT_FAMILY, 9))
+        self.user_role_lbl.pack(pady=(0, 10))
+
+        ttk.Button(right, text="Upload Photo", style="Neutral.TButton",
+                   command=self.upload_photo).pack(fill="x", pady=(0, 8))
+
+        self.pw_status_lbl = tk.Label(right, text="", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                                       font=(theme.FONT_FAMILY, 9, "bold"), wraplength=210, justify="left")
+        self.pw_status_lbl.pack(anchor="w", pady=(2, 6))
+        ttk.Button(right, text="Set / Reset Password", style="Primary.TButton",
+                   command=self.open_password_dialog).pack(fill="x")
+
+        tk.Frame(right, bg=theme.BORDER, height=1).pack(fill="x", pady=12)
+
         tk.Label(right, text="BARCODE PREVIEW", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
                  font=(theme.FONT_FAMILY, 8, "bold")).pack(anchor="w", pady=(0, 8))
-        self.barcode_canvas = tk.Canvas(right, width=280, height=110, highlightthickness=0,
+        self.barcode_canvas = tk.Canvas(right, width=250, height=100, highlightthickness=0,
                                          bg=theme.SURFACE)
         self.barcode_canvas.pack()
         self._barcode_photo = None
@@ -767,22 +882,60 @@ class UserTab(BaseTab):
         ttk.Button(btns, text="Clear Form", style="Ghost.TButton",
                    command=self._clear_form).pack(side="left", padx=4)
 
-        columns = ("id", "name", "role", "email", "student_id", "expiry_date", "barcode_number")
-        self.tree = ttk.Treeview(left, columns=columns, show="headings", height=13)
-        headers = ["ID", "Name", "Role", "Email", "Student ID", "Expiry", "Barcode No."]
-        widths = [40, 150, 80, 170, 100, 90, 110]
+        columns = ("id", "name", "role", "email", "student_id", "expiry_date",
+                   "barcode_number", "password_status")
+        self.tree = ttk.Treeview(left, columns=columns, show="headings", height=12)
+        headers = ["ID", "Name", "Role", "Email", "Student ID", "Expiry", "Barcode No.", "Password"]
+        widths = [36, 140, 75, 160, 95, 85, 100, 90]
         for c, h, w in zip(columns, headers, widths):
             self.tree.heading(c, text=h)
             self.tree.column(c, width=w, anchor="center")
         self.tree.pack(fill="both", expand=True)
         self._setup_tree(self.tree)
+        self.tree.tag_configure("pw_set", foreground=theme.SUCCESS)
+        self.tree.tag_configure("pw_unset", foreground=theme.MUTED_TEXT)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        showcase_outer, showcase_card = shadow_wrap(content)
+        showcase_outer.pack(fill="x", pady=(14, 0))
+        showcase_inner = tk.Frame(showcase_card, bg=theme.SURFACE)
+        showcase_inner.pack(fill="both", expand=True, padx=14, pady=12)
+        tk.Label(showcase_inner, text="USER DIRECTORY SHOWCASE", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                 font=(theme.FONT_FAMILY, 8, "bold")).pack(anchor="w", pady=(0, 6))
+        self.directory_carousel = ImageCarousel(showcase_inner, width=680, height=150,
+                                                 autoplay_ms=5000, on_select=self._select_from_carousel)
+        self.directory_carousel.pack()
+
+    # ---- avatar preview ----------------------------------------------------
+    def _render_avatar(self, user=None):
+        self.avatar_canvas.delete("all")
+        size = self.AVATAR_SIZE
+        if user is None:
+            self.avatar_canvas.create_rectangle(0, 0, size, size, fill=theme.NEUTRAL, outline="")
+            self.avatar_canvas.create_text(size / 2, size / 2, text="?",
+                                            font=(theme.FONT_FAMILY, 26, "bold"), fill=theme.MUTED_TEXT)
+            return
+        custom = user["profile_picture"] if "profile_picture" in user.keys() else None
+        path = assets.get_avatar("user", user["id"], user["name"], role=user["role"], custom_path=custom)
+        from PIL import Image, ImageTk
+        img = Image.open(path).resize((size, size), Image.LANCZOS)
+        self._avatar_photo = ImageTk.PhotoImage(img)
+        self.avatar_canvas.create_image(0, 0, anchor="nw", image=self._avatar_photo)
+
+    def _update_password_status(self, user):
+        has_pw = self.app.user_mgr.has_password(user["id"])
+        if has_pw:
+            self.pw_status_lbl.configure(text="\u2713 Password set", foreground=theme.SUCCESS)
+        else:
+            self.pw_status_lbl.configure(
+                text="No password yet - claimed on the user's first student-portal sign-in.",
+                foreground=theme.MUTED_TEXT)
 
     # ---- barcode preview -------------------------------------------------
     def _draw_barcode_placeholder(self, message):
         self.barcode_canvas.delete("all")
-        self.barcode_canvas.create_rectangle(0, 0, 280, 110, fill=theme.NEUTRAL, outline="")
-        self.barcode_canvas.create_text(140, 55, text=message, fill=theme.MUTED_TEXT,
+        self.barcode_canvas.create_rectangle(0, 0, 250, 100, fill=theme.NEUTRAL, outline="")
+        self.barcode_canvas.create_text(125, 50, text=message, fill=theme.MUTED_TEXT,
                                          font=(theme.FONT_FAMILY, 9), justify="center")
 
     def _show_barcode_for(self, number):
@@ -792,13 +945,21 @@ class UserTab(BaseTab):
             return
         from PIL import Image, ImageTk
         img = Image.open(path)
-        img.thumbnail((270, 100))
+        img.thumbnail((240, 90))
         self._barcode_photo = ImageTk.PhotoImage(img)
         self.barcode_canvas.delete("all")
-        self.barcode_canvas.create_image(140, 55, image=self._barcode_photo)
+        self.barcode_canvas.create_image(125, 50, image=self._barcode_photo)
 
     def _preview_typed_barcode(self):
         self._show_barcode_for(self.barcode_entry.get().strip())
+
+    # ---- directory showcase carousel ---------------------------------------
+    def _select_from_carousel(self, index):
+        if index < len(self._directory_slide_ids):
+            uid = self._directory_slide_ids[index]
+            if self.tree.exists(uid):
+                self.tree.selection_set(uid)
+                self.tree.see(uid)
 
     # ---- selection / form helpers -----------------------------------------
     def _on_select(self, _event):
@@ -816,6 +977,12 @@ class UserTab(BaseTab):
         self.expiry_entry.delete(0, "end"); self.expiry_entry.insert(0, u["expiry_date"] or "")
         self.barcode_entry.delete(0, "end"); self.barcode_entry.insert(0, u["barcode_number"] or "")
         self._show_barcode_for(u["barcode_number"])
+        self.user_name_lbl.configure(text=u["name"])
+        self.user_role_lbl.configure(text=u["role"])
+        self._render_avatar(u)
+        self._update_password_status(u)
+        if u["id"] in self._directory_id_to_slide:
+            self.directory_carousel.go_to(self._directory_id_to_slide[u["id"]])
 
     def _clear_form(self):
         self._selected_id = None
@@ -825,6 +992,10 @@ class UserTab(BaseTab):
             entry.delete(0, "end")
         self.role_cb.current(0)
         self._draw_barcode_placeholder("Select a user\nor scan a card")
+        self.user_name_lbl.configure(text="No user selected")
+        self.user_role_lbl.configure(text="")
+        self.pw_status_lbl.configure(text="")
+        self._render_avatar(None)
 
     def _collect_form(self):
         return dict(
@@ -875,12 +1046,31 @@ class UserTab(BaseTab):
     def refresh(self):
         for row in self.tree.get_children():
             self.tree.delete(row)
-        for u in self.app.user_mgr.list_users():
+        users = self.app.user_mgr.list_users()
+        for u in users:
+            has_pw = self.app.user_mgr.has_password(u["id"])
             self.tree.insert("", "end", iid=u["id"], values=(
                 u["id"], u["name"], u["role"], u["email"] or "",
-                u["student_id"] or "", u["expiry_date"] or "", u["barcode_number"] or ""
-            ))
+                u["student_id"] or "", u["expiry_date"] or "", u["barcode_number"] or "",
+                "Set" if has_pw else "Not set"
+            ), tags=("pw_set" if has_pw else "pw_unset",))
         restripe(self.tree)
+
+        paths = [assets.get_person_card(
+                    "user", u["id"], u["name"], role=u["role"],
+                    subtitle=f"{u['role']}  •  {u['student_id'] or u['email'] or ''}",
+                    status="Password set" if self.app.user_mgr.has_password(u["id"]) else "No password set",
+                    custom_path=u["profile_picture"] if "profile_picture" in u.keys() else None)
+                 for u in users]
+        captions = [f"{u['name']}  ({u['role']})" for u in users]
+        self._directory_slide_ids = [u["id"] for u in users]
+        self._directory_id_to_slide = {uid: i for i, uid in enumerate(self._directory_slide_ids)}
+        self.directory_carousel.set_slides(paths, captions)
+
+        if self._selected_id is not None:
+            u = self.app.user_mgr.get_user(self._selected_id)
+            if u:
+                self._update_password_status(u)
 
     def add_user(self):
         data = self._collect_form()
@@ -933,6 +1123,43 @@ class UserTab(BaseTab):
             self.app.user_mgr.delete_user(self._selected_id)
             self._clear_form()
             self.refresh()
+
+    # ---- photo & password management ---------------------------------------
+    def upload_photo(self):
+        if self._selected_id is None:
+            messagebox.showwarning("No selection", "Select a user first.")
+            return
+        u = self.app.user_mgr.get_user(self._selected_id)
+        path = filedialog.askopenfilename(
+            title=f"Choose a profile photo for {u['name']}",
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.bmp *.gif"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            saved_path = assets.save_profile_photo("user", u["id"], path)
+            self.app.user_mgr.update_profile_picture(u["id"], saved_path)
+        except Exception as exc:
+            messagebox.showerror("Upload failed", str(exc))
+            return
+        messagebox.showinfo("Photo updated", f"Profile photo updated for '{u['name']}'.")
+        self.refresh()
+        self.tree.selection_set(u["id"])
+        self.tree.see(u["id"])
+
+    def open_password_dialog(self):
+        if self._selected_id is None:
+            messagebox.showwarning("No selection", "Select a user first.")
+            return
+        u = self.app.user_mgr.get_user(self._selected_id)
+        SetPasswordDialog(self, u["name"], on_submit=lambda pw: self._do_set_password(u["id"], u["name"], pw))
+
+    def _do_set_password(self, user_id, name, new_password):
+        self.app.user_mgr.set_password(user_id, new_password)  # raises ValueError if too short
+        messagebox.showinfo("Password updated", f"Password for '{name}' has been set.")
+        self.refresh()
+        self.tree.selection_set(user_id)
+        self.tree.see(user_id)
 
 
 # ==========================================================================
@@ -1235,10 +1462,15 @@ class LoginWindow(tk.Tk):
 
         self.authenticated = False
         self.username = None
+        self.login_role = None          # "admin" or "student", once signed in
+        self.student_user = None        # the users-table row for a student sign-in
 
         self.db = Database()
         self.auth_mgr = AuthManager(self.db)
+        self.user_mgr = UserManager(self.db)
+        self.student_auth = StudentAuthManager(self.db, self.user_mgr)
 
+        self._mode = "admin"
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
 
@@ -1249,14 +1481,14 @@ class LoginWindow(tk.Tk):
         card_shadow, card = shadow_wrap(center)
         card_shadow.pack(padx=10, pady=10)
         card.pack_propagate(False)
-        card.configure(width=860, height=540)
+        card.configure(width=860, height=560)
 
         row = tk.Frame(card, bg=theme.SURFACE)
         row.pack(fill="both", expand=True)
 
         # ---- left: gradient brand panel (baked-in title/tagline image) ----
         from PIL import Image, ImageTk
-        panel_size = (340, 540)
+        panel_size = (340, 560)
         panel_path = assets.get_brand_panel(panel_size, title="Facilities Hub",
                                              subtitle="Book smarter. Manage better.")
         self._brand_photo = ImageTk.PhotoImage(Image.open(panel_path))
@@ -1269,20 +1501,41 @@ class LoginWindow(tk.Tk):
         inner = tk.Frame(wrap, bg=theme.SURFACE)
         inner.place(relx=0.5, rely=0.5, anchor="center")
 
-        tk.Label(inner, text="Welcome back", bg=theme.SURFACE, fg=theme.TEXT,
+        # ---- mode switch: Staff/Admin vs Student ----
+        toggle_row = tk.Frame(inner, bg=theme.SURFACE)
+        toggle_row.pack(anchor="w", pady=(0, 20))
+        self.admin_mode_btn = ttk.Button(toggle_row, text="Staff / Admin", width=14,
+                                          command=lambda: self._set_mode("admin"))
+        self.admin_mode_btn.pack(side="left")
+        self.student_mode_btn = ttk.Button(toggle_row, text="Student", width=14,
+                                            command=lambda: self._set_mode("student"))
+        self.student_mode_btn.pack(side="left", padx=(6, 0))
+
+        self.form_frame = tk.Frame(inner, bg=theme.SURFACE, width=340)
+        self.form_frame.pack(fill="both")
+
+        self._build_admin_form()
+        self._build_student_form()
+        self._set_mode("admin")
+
+    # ---- admin (staff) sign-in form ---------------------------------------
+    def _build_admin_form(self):
+        f = self.admin_form = tk.Frame(self.form_frame, bg=theme.SURFACE)
+
+        tk.Label(f, text="Welcome back", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 18, "bold")).pack(anchor="w")
-        tk.Label(inner, text="Sign in with your administrator account to continue.",
+        tk.Label(f, text="Sign in with your administrator account to continue.",
                  bg=theme.SURFACE, fg=theme.MUTED_TEXT, wraplength=320, justify="left",
                  font=(theme.FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 26))
 
-        tk.Label(inner, text="Username", bg=theme.SURFACE, fg=theme.TEXT,
+        tk.Label(f, text="Username", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
-        self.username_entry = ttk.Entry(inner, width=30)
+        self.username_entry = ttk.Entry(f, width=30)
         self.username_entry.pack(pady=(3, 14), fill="x")
 
-        tk.Label(inner, text="Password", bg=theme.SURFACE, fg=theme.TEXT,
+        tk.Label(f, text="Password", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
-        pw_row = tk.Frame(inner, bg=theme.SURFACE)
+        pw_row = tk.Frame(f, bg=theme.SURFACE)
         pw_row.pack(fill="x", pady=(3, 4))
         self.password_entry = ttk.Entry(pw_row, show="\u2022")
         self.password_entry.pack(side="left", fill="x", expand=True)
@@ -1291,18 +1544,17 @@ class LoginWindow(tk.Tk):
                                       command=self._toggle_pw)
         self.toggle_btn.pack(side="left", padx=(6, 0))
 
-        self.error_label = tk.Label(inner, text="", bg=theme.SURFACE, fg=theme.DANGER,
+        self.error_label = tk.Label(f, text="", bg=theme.SURFACE, fg=theme.DANGER,
                                      font=(theme.FONT_FAMILY, 9), wraplength=280, justify="left")
         self.error_label.pack(anchor="w", pady=(6, 12))
 
-        ttk.Button(inner, text="Sign In", style="Primary.TButton",
+        ttk.Button(f, text="Sign In", style="Primary.TButton",
                    command=self._attempt_login).pack(fill="x")
 
-        tk.Label(inner, text=f"Default admin login: {AuthManager.DEFAULT_USERNAME} / "
-                             f"{AuthManager.DEFAULT_PASSWORD}",
+        tk.Label(f, text=f"Default admin login: {AuthManager.DEFAULT_USERNAME} / "
+                         f"{AuthManager.DEFAULT_PASSWORD}",
                  bg=theme.SURFACE, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 8)).pack(pady=(18, 0))
 
-        self.username_entry.focus_set()
         self.username_entry.bind("<Return>", lambda e: self.password_entry.focus_set())
         self.password_entry.bind("<Return>", lambda e: self._attempt_login())
 
@@ -1319,6 +1571,7 @@ class LoginWindow(tk.Tk):
             return
         if self.auth_mgr.verify_login(username, password):
             self.authenticated = True
+            self.login_role = "admin"
             self.username = username
             self.db.close()
             self.destroy()
@@ -1327,6 +1580,97 @@ class LoginWindow(tk.Tk):
             self.password_entry.delete(0, "end")
             self.password_entry.focus_set()
 
+    # ---- student sign-in form ----------------------------------------------
+    def _build_student_form(self):
+        f = self.student_form = tk.Frame(self.form_frame, bg=theme.SURFACE)
+
+        tk.Label(f, text="Student sign in", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 18, "bold")).pack(anchor="w")
+        tk.Label(f, text="Sign in with your Student ID to book facilities, check "
+                          "availability, and manage your profile.",
+                 bg=theme.SURFACE, fg=theme.MUTED_TEXT, wraplength=320, justify="left",
+                 font=(theme.FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 26))
+
+        tk.Label(f, text="Student ID", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        self.sid_entry = ttk.Entry(f, width=30)
+        self.sid_entry.pack(pady=(3, 14), fill="x")
+
+        tk.Label(f, text="Password", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        spw_row = tk.Frame(f, bg=theme.SURFACE)
+        spw_row.pack(fill="x", pady=(3, 4))
+        self.spassword_entry = ttk.Entry(spw_row, show="\u2022")
+        self.spassword_entry.pack(side="left", fill="x", expand=True)
+        self._show_spw = False
+        self.stoggle_btn = ttk.Button(spw_row, text="Show", width=6, style="Neutral.TButton",
+                                       command=self._toggle_spw)
+        self.stoggle_btn.pack(side="left", padx=(6, 0))
+
+        self.student_error_label = tk.Label(f, text="", bg=theme.SURFACE, fg=theme.DANGER,
+                                             font=(theme.FONT_FAMILY, 9), wraplength=280, justify="left")
+        self.student_error_label.pack(anchor="w", pady=(6, 12))
+
+        ttk.Button(f, text="Sign In", style="Primary.TButton",
+                   command=self._attempt_student_login).pack(fill="x")
+
+        tk.Label(f, text="First time signing in? Enter your Student ID and choose a "
+                          "password (6+ characters) - it will become your account password.",
+                 bg=theme.SURFACE, fg=theme.MUTED_TEXT, wraplength=320, justify="left",
+                 font=(theme.FONT_FAMILY, 8)).pack(pady=(18, 0), anchor="w")
+
+        self.sid_entry.bind("<Return>", lambda e: self.spassword_entry.focus_set())
+        self.spassword_entry.bind("<Return>", lambda e: self._attempt_student_login())
+
+    def _toggle_spw(self):
+        self._show_spw = not self._show_spw
+        self.spassword_entry.configure(show="" if self._show_spw else "\u2022")
+        self.stoggle_btn.configure(text="Hide" if self._show_spw else "Show")
+
+    def _attempt_student_login(self):
+        student_id = self.sid_entry.get().strip().upper()
+        password = self.spassword_entry.get()
+        if not student_id or not password:
+            self.student_error_label.configure(text="Please enter both Student ID and password.")
+            return
+        student = self.student_auth.find_student(student_id)
+        if student is None:
+            self.student_error_label.configure(
+                text="No student account found with that Student ID.")
+            return
+        first_time = not self.user_mgr.has_password(student["id"])
+        user = self.student_auth.verify_login(student_id, password)
+        if user is None:
+            if first_time:
+                self.student_error_label.configure(
+                    text="Please choose a password of at least 6 characters.")
+            else:
+                self.student_error_label.configure(
+                    text="Incorrect password. Please try again.")
+            self.spassword_entry.delete(0, "end")
+            self.spassword_entry.focus_set()
+            return
+        self.authenticated = True
+        self.login_role = "student"
+        self.student_user = user
+        self.db.close()
+        self.destroy()
+
+    # ---- mode switching ----------------------------------------------------
+    def _set_mode(self, mode):
+        self._mode = mode
+        is_admin = mode == "admin"
+        self.admin_mode_btn.configure(style="Primary.TButton" if is_admin else "Neutral.TButton")
+        self.student_mode_btn.configure(style="Neutral.TButton" if is_admin else "Primary.TButton")
+        if is_admin:
+            self.student_form.pack_forget()
+            self.admin_form.pack(fill="both")
+            self.username_entry.focus_set()
+        else:
+            self.admin_form.pack_forget()
+            self.student_form.pack(fill="both")
+            self.sid_entry.focus_set()
+
     def _on_cancel(self):
         self.authenticated = False
         try:
@@ -1334,6 +1678,764 @@ class LoginWindow(tk.Tk):
         except Exception:
             pass
         self.destroy()
+
+
+# ==========================================================================
+# Student portal tabs - booking, availability, and self-service profile.
+# Deliberately separate from BookingTab/UserTab: a student may only book
+# for themselves, browse (not manage) facilities, and edit their own
+# profile - never anyone else's record or the facility master data.
+# ==========================================================================
+class StudentBookingTab(BaseTab):
+    def _build_ui(self):
+        self._page_header("Book a Facility",
+                           "Reserve a room, sports facility, or piece of equipment for yourself.")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both", expand=True)
+
+        preview_outer, preview_card = shadow_wrap(body)
+        preview_outer.pack(side="right", fill="y", padx=(14, 0))
+        right = tk.Frame(preview_card, bg=theme.SURFACE, width=220)
+        right.pack(fill="both", expand=True, padx=14, pady=14)
+        right.pack_propagate(False)
+        tk.Label(right, text="SELECTED FACILITY", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                 font=(theme.FONT_FAMILY, 8, "bold")).pack(anchor="w")
+        self.preview_canvas = tk.Canvas(right, width=200, height=100, highlightthickness=0,
+                                         bg=theme.NEUTRAL)
+        self.preview_canvas.pack(pady=(8, 8))
+        self.preview_name = tk.Label(right, text="No facility selected", bg=theme.SURFACE,
+                                      fg=theme.TEXT, font=(theme.FONT_FAMILY, 11, "bold"),
+                                      wraplength=200, justify="left")
+        self.preview_name.pack(anchor="w")
+        self.preview_info = tk.Label(right, text="", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                                      font=(theme.FONT_FAMILY, 9), wraplength=200, justify="left")
+        self.preview_info.pack(anchor="w", pady=(4, 0))
+
+        tk.Frame(right, bg=theme.BORDER, height=1).pack(fill="x", pady=12)
+
+        tk.Label(right, text="FACILITIES SHOWCASE", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                 font=(theme.FONT_FAMILY, 8, "bold")).pack(anchor="w", pady=(0, 6))
+        self.showcase_carousel = ImageCarousel(right, width=200, height=120, autoplay_ms=4500,
+                                                on_select=self._select_from_showcase)
+        self.showcase_carousel.pack()
+        tk.Label(right, text="Browse what's available - click a photo to select it above.",
+                 bg=theme.SURFACE, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 8),
+                 wraplength=200, justify="left").pack(anchor="w", pady=(6, 0))
+
+        form = ttk.LabelFrame(left, text="New Booking Request", style="Card.TLabelframe", padding=12)
+        form.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(form, text="Category:").grid(row=0, column=0, sticky="w", padx=4, pady=5)
+        self.category_cb = ttk.Combobox(form, state="readonly", width=14,
+                                         values=["Room", "Sports", "Equipment"])
+        self.category_cb.set("Room")
+        self.category_cb.grid(row=0, column=1, padx=4, pady=5)
+        self.category_cb.bind("<<ComboboxSelected>>", lambda e: self._facility_map())
+
+        ttk.Label(form, text="Facility:").grid(row=0, column=2, sticky="w", padx=4, pady=5)
+        self.facility_cb = ttk.Combobox(form, state="readonly", width=26)
+        self.facility_cb.grid(row=0, column=3, padx=4, pady=5)
+        self.facility_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
+
+        ttk.Label(form, text="Date:").grid(row=1, column=0, sticky="w", padx=4, pady=5)
+        self.date_entry = DateEntry(form, order="ymd", width=12)
+        self.date_entry.insert(0, date.today().isoformat())
+        self.date_entry.grid(row=1, column=1, sticky="w", padx=4, pady=5)
+
+        ttk.Label(form, text="Start (HH:MM):").grid(row=1, column=2, sticky="w", padx=4, pady=5)
+        self.start_entry = ttk.Entry(form, width=10)
+        self.start_entry.insert(0, "09:00")
+        self.start_entry.grid(row=1, column=3, sticky="w", padx=4, pady=5)
+
+        ttk.Label(form, text="End (HH:MM):").grid(row=1, column=4, sticky="w", padx=4, pady=5)
+        self.end_entry = ttk.Entry(form, width=10)
+        self.end_entry.insert(0, "10:00")
+        self.end_entry.grid(row=1, column=5, sticky="w", padx=4, pady=5)
+
+        ttk.Label(form, text="Purpose:").grid(row=2, column=0, sticky="w", padx=4, pady=5)
+        self.purpose_entry = ttk.Entry(form, width=60)
+        self.purpose_entry.grid(row=2, column=1, columnspan=4, sticky="we", padx=4, pady=5)
+
+        ttk.Button(form, text="Submit Request", style="Primary.TButton",
+                   command=self.submit_booking).grid(row=2, column=5, padx=4, pady=5, sticky="e")
+
+        ttk.Label(left, text="My Bookings", style="SubHeading.TLabel").pack(anchor="w", pady=(8, 4))
+
+        filter_bar = ttk.Frame(left)
+        filter_bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(filter_bar, text="Filter status:").pack(side="left")
+        self.status_filter = ttk.Combobox(
+            filter_bar, state="readonly", width=12,
+            values=["All", "Pending", "Approved", "Cancelled", "Completed"]
+        )
+        self.status_filter.set("All")
+        self.status_filter.pack(side="left", padx=4)
+        self.status_filter.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Button(filter_bar, text="Refresh", style="Neutral.TButton",
+                   command=self.refresh).pack(side="left", padx=6)
+
+        table_wrap = ttk.Frame(left, style="Surface.TFrame")
+        table_wrap.pack(fill="both", expand=True)
+        columns = ("id", "facility", "category", "date", "start", "end", "purpose", "status")
+        self.tree = ttk.Treeview(table_wrap, columns=columns, show="headings", height=11)
+        headers = ["ID", "Facility", "Category", "Date", "Start", "End", "Purpose", "Status"]
+        widths = [40, 150, 90, 90, 60, 60, 220, 90]
+        for c, h, w in zip(columns, headers, widths):
+            self.tree.heading(c, text=h)
+            self.tree.column(c, width=w, anchor="center" if c != "purpose" else "w")
+        self.tree.pack(fill="both", expand=True)
+        self._setup_tree(self.tree)
+
+        actions = ttk.Frame(left)
+        actions.pack(fill="x", pady=8)
+        ttk.Button(actions, text="Cancel Booking", style="Danger.TButton",
+                   command=self.cancel_selected).pack(side="left", padx=4)
+        ttk.Button(actions, text="Reschedule", style="Neutral.TButton",
+                   command=self.reschedule_selected).pack(side="left", padx=4)
+
+    # ---------------- data helpers ----------------
+    def _facility_map(self):
+        category = self.category_cb.get()
+        facilities = self.app.facility_mgr.list_facilities(category)
+        self._facility_rows = {f["id"]: f for f in facilities}
+        self._facilities = {f"{f['name']} ({f['type']})": f["id"] for f in facilities}
+        self.facility_cb["values"] = list(self._facilities.keys())
+        if self.facility_cb.get() not in self._facilities:
+            self.facility_cb.set("")
+        self._update_preview()
+
+        paths = [assets.get_facility_card(f) for f in facilities]
+        captions = [f["name"] for f in facilities]
+        self._showcase_ids = [f["id"] for f in facilities]
+        self.showcase_carousel.set_slides(paths, captions)
+
+    def _select_from_showcase(self, index):
+        if index < len(self._showcase_ids):
+            fid = self._showcase_ids[index]
+            f = self._facility_rows.get(fid)
+            if f:
+                label = f"{f['name']} ({f['type']})"
+                self.facility_cb.set(label)
+                self._update_preview()
+
+    def _update_preview(self):
+        label = self.facility_cb.get()
+        self.preview_canvas.delete("all")
+        if not label or label not in self._facilities:
+            self.preview_name.configure(text="No facility selected")
+            self.preview_info.configure(text="")
+            return
+        f = self._facility_rows[self._facilities[label]]
+        try:
+            from PIL import Image, ImageTk
+            path = assets.get_facility_card(f)
+            img = Image.open(path).resize((200, 100))
+            self._preview_photo = ImageTk.PhotoImage(img)
+            self.preview_canvas.create_image(0, 0, anchor="nw", image=self._preview_photo)
+        except Exception:
+            self.preview_canvas.create_rectangle(0, 0, 200, 100, fill=theme.NEUTRAL, outline="")
+        self.preview_name.configure(text=f["name"])
+        self.preview_info.configure(
+            text=f"{f['type']} • {f['location'] or 'Unassigned'}\nCapacity {f['capacity']} • {f['condition']}"
+        )
+
+    def refresh(self):
+        self._facility_map()
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        status = self.status_filter.get()
+        for b in self.app.booking_mgr.list_bookings(None, status, None):
+            if b["user_id"] != self.app.student_id:
+                continue
+            self.tree.insert("", "end", iid=b["id"], values=(
+                b["id"], b["facility_name"], b["category"], b["booking_date"],
+                b["start_time"], b["end_time"], b["purpose"] or "", b["status"]
+            ), tags=(tag_for_status(b["status"]),))
+        restripe(self.tree)
+
+    def submit_booking(self):
+        fac_label = self.facility_cb.get()
+        booking_date = self.date_entry.get().strip()
+        start_time = self.start_entry.get().strip()
+        end_time = self.end_entry.get().strip()
+        purpose = self.purpose_entry.get().strip()
+        if not all((fac_label, booking_date, start_time, end_time, purpose)):
+            messagebox.showwarning(
+                "Missing info",
+                "Please fill in facility, date, start time, end time, and purpose.",
+            )
+            return
+        details = (
+            f"Facility: {fac_label}\nDate: {booking_date}\n"
+            f"Time: {start_time} - {end_time}\n\n"
+            "Submit this booking request?"
+        )
+        if not confirm("Confirm Booking Request", details):
+            return
+        try:
+            self.app.booking_mgr.create_booking(
+                self._facilities[fac_label],
+                self.app.student_id,
+                booking_date,
+                start_time,
+                end_time,
+                purpose,
+            )
+            messagebox.showinfo("Success", "Booking request submitted (status: Pending).")
+            self.purpose_entry.delete(0, "end")
+            self.refresh()
+        except ValueError as e:
+            messagebox.showerror("Booking error", str(e))
+
+    def _selected_id(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("No selection", "Please select one of your bookings first.")
+            return None
+        return int(sel[0])
+
+    def cancel_selected(self):
+        bid = self._selected_id()
+        if bid is None:
+            return
+        if not confirm("Cancel Booking", "Are you sure you want to cancel this booking?", danger=True):
+            return
+        try:
+            self.app.booking_mgr.cancel_booking(bid)
+        except ValueError as exc:
+            messagebox.showerror("Booking error", str(exc))
+            return
+        self.refresh()
+
+    def reschedule_selected(self):
+        bid = self._selected_id()
+        if bid is None:
+            return
+        win = tk.Toplevel(self)
+        win.title("Reschedule Booking")
+        win.configure(bg=theme.BG)
+        win.resizable(False, False)
+        pad = dict(padx=10, pady=6)
+        ttk.Label(win, text="New date:").grid(row=0, column=0, sticky="w", **pad)
+        d = DateEntry(win, order="ymd", width=12)
+        d.insert(0, date.today().isoformat())
+        d.grid(row=0, column=1, **pad)
+        ttk.Label(win, text="New start (HH:MM):").grid(row=1, column=0, sticky="w", **pad)
+        s = ttk.Entry(win); s.insert(0, "09:00"); s.grid(row=1, column=1, **pad)
+        ttk.Label(win, text="New end (HH:MM):").grid(row=2, column=0, sticky="w", **pad)
+        e = ttk.Entry(win); e.insert(0, "10:00"); e.grid(row=2, column=1, **pad)
+
+        def do_reschedule():
+            try:
+                self.app.booking_mgr.reschedule(bid, d.get().strip(), s.get().strip(), e.get().strip())
+            except ValueError as exc:
+                messagebox.showerror("Booking error", str(exc))
+                return
+            win.destroy()
+            self.refresh()
+
+        ttk.Button(win, text="Save", style="Primary.TButton", command=do_reschedule).grid(
+            row=3, column=0, columnspan=2, pady=10)
+
+
+class StudentAvailabilityTab(BaseTab):
+    def _build_ui(self):
+        self._page_header("Check Availability",
+                           "See which facilities are free (and when they're booked) for a given date.")
+
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=(0, 10))
+        ttk.Label(bar, text="Category:").pack(side="left")
+        self.category_cb = ttk.Combobox(bar, state="readonly", width=14,
+                                         values=["All", "Room", "Sports", "Equipment"])
+        self.category_cb.set("All")
+        self.category_cb.pack(side="left", padx=4)
+        ttk.Label(bar, text="Date:").pack(side="left", padx=(12, 0))
+        self.date_entry = DateEntry(bar, order="ymd", width=12)
+        self.date_entry.insert(0, date.today().isoformat())
+        self.date_entry.pack(side="left", padx=4)
+        ttk.Button(bar, text="Check Availability", style="Primary.TButton",
+                   command=self.refresh).pack(side="left", padx=8)
+
+        columns = ("facility", "category", "type", "location", "capacity", "condition", "booked_slots")
+        self.tree = ttk.Treeview(self, columns=columns, show="headings", height=16)
+        headers = ["Facility", "Category", "Type", "Location", "Capacity", "Condition", "Booked Slots"]
+        widths = [140, 90, 110, 110, 80, 130, 260]
+        for c, h, w in zip(columns, headers, widths):
+            self.tree.heading(c, text=h)
+            self.tree.column(c, width=w, anchor="center" if c != "booked_slots" else "w")
+        self.tree.pack(fill="both", expand=True)
+        self._setup_tree(self.tree)
+
+    def refresh(self):
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        category = self.category_cb.get()
+        target_date = self.date_entry.get().strip() or date.today().isoformat()
+        facilities = self.app.facility_mgr.list_facilities(category)
+        bookings = self.app.booking_mgr.list_bookings(category if category != "All" else None)
+        by_facility = {}
+        for b in bookings:
+            if b["booking_date"] != target_date or b["status"] not in ("Pending", "Approved"):
+                continue
+            by_facility.setdefault(b["facility_id"], []).append(f"{b['start_time']}-{b['end_time']}")
+        for f in facilities:
+            slots = sorted(by_facility.get(f["id"], []))
+            booked_text = ", ".join(slots) if slots else "Free all day"
+            self.tree.insert("", "end", iid=f["id"], values=(
+                f["name"], f["category"], f["type"], f["location"] or "Unassigned",
+                f["capacity"], f["condition"], booked_text
+            ), tags=(tag_for_condition(f["condition"]),))
+        restripe(self.tree)
+
+
+class StudentProfileTab(BaseTab):
+    """
+    Self-service profile: a student can update their own name/email,
+    upload a profile picture, and reset their own password. Institutional
+    card data (Student ID, card expiry, barcode number) stays read-only
+    here - it can only be changed by facilities staff in Manage Users.
+    """
+    PIC_SIZE = 140
+
+    def _build_ui(self):
+        self._page_header("My Profile", "View your details, update your photo, and manage your password.")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+
+        left_outer, left_card = shadow_wrap(body)
+        left_outer.pack(side="left", fill="y", padx=(0, 16))
+        left = tk.Frame(left_card, bg=theme.SURFACE, width=220)
+        left.pack(fill="both", expand=True, padx=18, pady=18)
+
+        self.pic_canvas = tk.Canvas(left, width=self.PIC_SIZE, height=self.PIC_SIZE,
+                                     highlightthickness=0, bg=theme.NEUTRAL)
+        self.pic_canvas.pack()
+        ttk.Button(left, text="Change Photo", style="Neutral.TButton",
+                   command=self.change_photo).pack(pady=(10, 0), fill="x")
+
+        self.name_lbl = tk.Label(left, text="", bg=theme.SURFACE, fg=theme.TEXT,
+                                  font=(theme.FONT_FAMILY, 13, "bold"), wraplength=200)
+        self.name_lbl.pack(pady=(14, 0))
+        self.sid_lbl = tk.Label(left, text="", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                                 font=(theme.FONT_FAMILY, 9))
+        self.sid_lbl.pack()
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True)
+
+        info = ttk.LabelFrame(right, text="Account Information", style="Card.TLabelframe", padding=14)
+        info.pack(fill="x", pady=(0, 14))
+
+        ttk.Label(info, text="Full Name:").grid(row=0, column=0, sticky="w", padx=4, pady=6)
+        self.name_entry = ttk.Entry(info, width=32)
+        self.name_entry.grid(row=0, column=1, padx=4, pady=6)
+
+        ttk.Label(info, text="Email:").grid(row=0, column=2, sticky="w", padx=4, pady=6)
+        self.email_entry = ttk.Entry(info, width=32)
+        self.email_entry.grid(row=0, column=3, padx=4, pady=6)
+
+        ttk.Label(info, text="Student ID:").grid(row=1, column=0, sticky="w", padx=4, pady=6)
+        self.sid_value_lbl = ttk.Label(info, text="", style="OnCardMuted.TLabel")
+        self.sid_value_lbl.grid(row=1, column=1, sticky="w", padx=4)
+
+        ttk.Label(info, text="Card Expiry:").grid(row=1, column=2, sticky="w", padx=4, pady=6)
+        self.expiry_value_lbl = ttk.Label(info, text="", style="OnCardMuted.TLabel")
+        self.expiry_value_lbl.grid(row=1, column=3, sticky="w", padx=4)
+
+        ttk.Label(info, text="Barcode No.:").grid(row=2, column=0, sticky="w", padx=4, pady=6)
+        self.barcode_value_lbl = ttk.Label(info, text="", style="OnCardMuted.TLabel")
+        self.barcode_value_lbl.grid(row=2, column=1, sticky="w", padx=4)
+
+        ttk.Label(info, text="Student ID, card expiry, and barcode number are set from your ID "
+                              "card and can only be changed by facilities staff.",
+                  style="Muted.TLabel", wraplength=480, justify="left").grid(
+            row=3, column=0, columnspan=4, sticky="w", padx=4, pady=(8, 0))
+
+        ttk.Button(info, text="Save Changes", style="Primary.TButton",
+                   command=self.save_profile).grid(row=4, column=3, sticky="e", padx=4, pady=(12, 0))
+
+        pw = ttk.LabelFrame(right, text="Change Password", style="Card.TLabelframe", padding=14)
+        pw.pack(fill="x")
+        ttk.Label(pw, text="Current Password:").grid(row=0, column=0, sticky="w", padx=4, pady=6)
+        self.cur_pw_entry = ttk.Entry(pw, show="\u2022", width=24)
+        self.cur_pw_entry.grid(row=0, column=1, padx=4, pady=6)
+        ttk.Label(pw, text="New Password:").grid(row=1, column=0, sticky="w", padx=4, pady=6)
+        self.new_pw_entry = ttk.Entry(pw, show="\u2022", width=24)
+        self.new_pw_entry.grid(row=1, column=1, padx=4, pady=6)
+        ttk.Label(pw, text="Confirm New Password:").grid(row=2, column=0, sticky="w", padx=4, pady=6)
+        self.confirm_pw_entry = ttk.Entry(pw, show="\u2022", width=24)
+        self.confirm_pw_entry.grid(row=2, column=1, padx=4, pady=6)
+        self.pw_status_lbl = ttk.Label(pw, text="", style="Muted.TLabel")
+        self.pw_status_lbl.grid(row=3, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        ttk.Button(pw, text="Update Password", style="Primary.TButton",
+                   command=self.change_password).grid(row=1, column=2, padx=10)
+
+    def refresh(self):
+        user = self.app.user_mgr.get_user(self.app.student_id)
+        if user is None:
+            return
+        self._user = user
+        self.name_lbl.configure(text=user["name"])
+        self.sid_lbl.configure(text=user["student_id"])
+        self.name_entry.delete(0, "end")
+        self.name_entry.insert(0, user["name"])
+        self.email_entry.delete(0, "end")
+        self.email_entry.insert(0, user["email"])
+        self.sid_value_lbl.configure(text=user["student_id"])
+        self.expiry_value_lbl.configure(text=user["expiry_date"])
+        self.barcode_value_lbl.configure(text=user["barcode_number"])
+        self._render_picture(user["profile_picture"])
+
+    def _render_picture(self, path):
+        self.pic_canvas.delete("all")
+        try:
+            if not path or not os.path.exists(path):
+                raise FileNotFoundError
+            from PIL import Image, ImageTk
+            img = Image.open(path).resize((self.PIC_SIZE, self.PIC_SIZE), Image.LANCZOS)
+            self._pic_photo = ImageTk.PhotoImage(img)
+            self.pic_canvas.create_image(0, 0, anchor="nw", image=self._pic_photo)
+        except Exception:
+            self.pic_canvas.create_rectangle(0, 0, self.PIC_SIZE, self.PIC_SIZE,
+                                              fill=theme.NEUTRAL, outline="")
+            words = (self._user["name"].split() if self._user else [])[:2]
+            initials = "".join(w[0] for w in words).upper() if words else "?"
+            self.pic_canvas.create_text(self.PIC_SIZE / 2, self.PIC_SIZE / 2, text=initials,
+                                         font=(theme.FONT_FAMILY, 34, "bold"), fill=theme.MUTED_TEXT)
+
+    def change_photo(self):
+        path = filedialog.askopenfilename(
+            title="Choose a profile photo",
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.gif *.bmp")])
+        if not path:
+            return
+        try:
+            from PIL import Image
+            base_dir = Path(__file__).resolve().parent
+            pics_dir = base_dir / "assets" / "profile_pics"
+            pics_dir.mkdir(parents=True, exist_ok=True)
+            dest = pics_dir / f"user_{self.app.student_id}.png"
+            img = Image.open(path).convert("RGB")
+            # Crop to a centered square first so odd aspect-ratio photos
+            # still fill the avatar slot without distortion.
+            w, h = img.size
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            img = img.crop((left, top, left + side, top + side)).resize((300, 300), Image.LANCZOS)
+            img.save(dest, "PNG")
+        except Exception as exc:
+            messagebox.showerror("Photo error", f"Could not use that image:\n{exc}")
+            return
+        self.app.user_mgr.update_profile_picture(self.app.student_id, str(dest))
+        self.refresh()
+
+    def save_profile(self):
+        name = self.name_entry.get().strip()
+        email = self.email_entry.get().strip()
+        if not name or not email:
+            messagebox.showwarning("Missing info", "Name and email cannot be empty.")
+            return
+        try:
+            self.app.user_mgr.update_user(self.app.student_id, name=name, email=email)
+        except ValueError as exc:
+            messagebox.showerror("Profile error", str(exc))
+            return
+        messagebox.showinfo("Saved", "Your profile has been updated.")
+        self.refresh()
+
+    def change_password(self):
+        current = self.cur_pw_entry.get()
+        new = self.new_pw_entry.get()
+        confirm_new = self.confirm_pw_entry.get()
+        if not self.app.user_mgr.verify_password(self.app.student_id, current):
+            self.pw_status_lbl.configure(text="Current password is incorrect.", foreground=theme.DANGER)
+            return
+        if new != confirm_new:
+            self.pw_status_lbl.configure(text="New passwords do not match.", foreground=theme.DANGER)
+            return
+        try:
+            self.app.user_mgr.set_password(self.app.student_id, new)
+        except ValueError as exc:
+            self.pw_status_lbl.configure(text=str(exc), foreground=theme.DANGER)
+            return
+        self.cur_pw_entry.delete(0, "end")
+        self.new_pw_entry.delete(0, "end")
+        self.confirm_pw_entry.delete(0, "end")
+        self.pw_status_lbl.configure(text="Password updated successfully.", foreground=theme.SUCCESS)
+
+
+# ==========================================================================
+# Student portal application - the window shown after a student signs in
+# ==========================================================================
+class StudentApp(tk.Tk):
+    def __init__(self, current_student):
+        super().__init__()
+        self.title(f"{APP_TITLE} - Student Portal")
+        self.geometry("1180x740")
+        self.minsize(1000, 640)
+
+        self.current_student = current_student
+        self.student_id = current_student["id"]
+        self.logout_requested = False
+        self._current_tab_key = "book"
+
+        theme.apply_theme(self)
+
+        self.db = Database()
+        self.user_mgr = UserManager(self.db)
+        self.facility_mgr = FacilityManager(self.db)
+        self.booking_mgr = BookingManager(self.db, self.facility_mgr)
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self):
+        for child in self.winfo_children():
+            child.destroy()
+
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(1, weight=1)
+
+        self._build_sidebar()
+
+        content_outer = tk.Frame(self, bg=theme.BG)
+        content_outer.grid(row=0, column=1, sticky="nsew")
+        content_outer.grid_rowconfigure(1, weight=1)
+        content_outer.grid_columnconfigure(0, weight=1)
+
+        self._build_topbar(content_outer)
+
+        self.content = tk.Frame(content_outer, bg=theme.BG)
+        self.content.grid(row=1, column=0, sticky="nsew", padx=24, pady=(10, 20))
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
+
+        self.book_tab = StudentBookingTab(self.content, self)
+        self.availability_tab = StudentAvailabilityTab(self.content, self)
+        self.profile_tab = StudentProfileTab(self.content, self)
+
+        self._tabs = {
+            "book": self.book_tab,
+            "availability": self.availability_tab,
+            "profile": self.profile_tab,
+        }
+        for frame in self._tabs.values():
+            frame.grid(row=0, column=0, sticky="nsew")
+
+        self.show_tab(self._current_tab_key)
+
+    def _build_topbar(self, parent):
+        topbar = tk.Frame(parent, bg=theme.BG)
+        topbar.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
+
+        right = tk.Frame(topbar, bg=theme.BG)
+        right.pack(side="right")
+
+        is_dark = theme.AppTheme.MODE == "dark"
+        self._theme_label = tk.Label(
+            right, text="Dark Mode" if is_dark else "Light Mode",
+            bg=theme.BG, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 9, "bold"))
+        self._theme_label.pack(side="left", padx=(0, 8))
+
+        self.theme_toggle = ThemeToggle(right, is_dark=is_dark, container_bg=theme.BG,
+                                         command=self._on_theme_toggle)
+        self.theme_toggle.pack(side="left")
+
+        return topbar
+
+    def _on_theme_toggle(self, is_dark):
+        theme.set_mode("dark" if is_dark else "light", root=self)
+        self._build_ui()
+
+    def _build_sidebar(self):
+        sidebar = tk.Frame(self, bg=theme.SIDEBAR_BG, width=220)
+        sidebar.grid(row=0, column=0, sticky="ns")
+        sidebar.grid_propagate(False)
+
+        brand = tk.Frame(sidebar, bg=theme.SIDEBAR_BG)
+        brand.pack(fill="x", padx=18, pady=(22, 18))
+        logo = logo_widget(brand, 38, theme.SIDEBAR_BG)
+        logo.pack(side="left")
+        text_box = tk.Frame(brand, bg=theme.SIDEBAR_BG)
+        text_box.pack(side="left", padx=(10, 0))
+        tk.Label(text_box, text="Facilities Hub", bg=theme.SIDEBAR_BG, fg="white",
+                 font=(theme.FONT_FAMILY, 12, "bold")).pack(anchor="w")
+        tk.Label(text_box, text="Student Portal", bg=theme.SIDEBAR_BG, fg=theme.SIDEBAR_TEXT_MUTED,
+                 font=(theme.FONT_FAMILY, 8)).pack(anchor="w")
+
+        tk.Frame(sidebar, bg=theme.SIDEBAR_BG_HOVER, height=1).pack(fill="x", padx=18, pady=(0, 10))
+
+        nav_defs = [
+            ("book", "\U0001F4C5", "Book a Facility"),
+            ("availability", "\U0001F50D", "Check Availability"),
+            ("profile", "\U0001F464", "My Profile"),
+        ]
+        self._nav_items = {}
+        for key, icon, label in nav_defs:
+            item = NavItem(sidebar, icon, label, command=lambda k=key: self.show_tab(k))
+            item.pack(fill="x", padx=10, pady=2)
+            self._nav_items[key] = item
+
+        footer = tk.Frame(sidebar, bg=theme.SIDEBAR_BG)
+        footer.pack(side="bottom", fill="x", padx=18, pady=16)
+        tk.Label(footer, text=f"Signed in as {self.current_student['name']}", bg=theme.SIDEBAR_BG,
+                 fg=theme.SIDEBAR_TEXT_MUTED, font=(theme.FONT_FAMILY, 8)).pack(anchor="w")
+        logout_lbl = tk.Label(footer, text="\u23FB  Log Out", bg=theme.SIDEBAR_BG,
+                               fg=theme.SIDEBAR_ACCENT, font=(theme.FONT_FAMILY, 9, "bold"),
+                               cursor="hand2")
+        logout_lbl.pack(anchor="w", pady=(8, 0))
+        logout_lbl.bind("<Button-1>", lambda e: self._request_logout())
+        logout_lbl.bind("<Enter>", lambda e: logout_lbl.configure(fg="white"))
+        logout_lbl.bind("<Leave>", lambda e: logout_lbl.configure(fg=theme.SIDEBAR_ACCENT))
+
+    def show_tab(self, key):
+        self._current_tab_key = key
+        for k, item in self._nav_items.items():
+            item.set_active(k == key)
+        frame = self._tabs[key]
+        frame.tkraise()
+        if hasattr(frame, "refresh"):
+            frame.refresh()
+
+    def _request_logout(self):
+        if confirm("Log Out", "Are you sure you want to log out?"):
+            self.logout_requested = True
+            self.db.close()
+            self.destroy()
+
+    def _on_close(self):
+        if confirm("Exit Application", "Are you sure you want to exit?"):
+            self.db.close()
+            self.destroy()
+
+
+# ==========================================================================
+# Admin's own profile tab - photo, account info, change-password
+# ==========================================================================
+class AdminProfileTab(BaseTab):
+    """
+    Self-service profile for the signed-in admin/staff account: upload a
+    profile photo and change their own password (current password required).
+    Mirrors StudentProfileTab's layout for visual consistency across the app.
+    """
+    PIC_SIZE = 140
+
+    def _build_ui(self):
+        self._page_header("My Profile", "View your account, update your photo, and manage your password.")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+
+        left_outer, left_card = shadow_wrap(body)
+        left_outer.pack(side="left", fill="y", padx=(0, 16))
+        left = tk.Frame(left_card, bg=theme.SURFACE, width=220)
+        left.pack(fill="both", expand=True, padx=18, pady=18)
+
+        self.pic_canvas = tk.Canvas(left, width=self.PIC_SIZE, height=self.PIC_SIZE,
+                                     highlightthickness=0, bg=theme.NEUTRAL)
+        self.pic_canvas.pack()
+        ttk.Button(left, text="Change Photo", style="Neutral.TButton",
+                   command=self.change_photo).pack(pady=(10, 0), fill="x")
+
+        self.name_lbl = tk.Label(left, text="", bg=theme.SURFACE, fg=theme.TEXT,
+                                  font=(theme.FONT_FAMILY, 13, "bold"), wraplength=200)
+        self.name_lbl.pack(pady=(14, 0))
+        self.role_lbl = tk.Label(left, text="Administrator", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                                  font=(theme.FONT_FAMILY, 9))
+        self.role_lbl.pack()
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True)
+
+        info = ttk.LabelFrame(right, text="Account Information", style="Card.TLabelframe", padding=14)
+        info.pack(fill="x", pady=(0, 14))
+        ttk.Label(info, text="Username:").grid(row=0, column=0, sticky="w", padx=4, pady=6)
+        self.username_lbl = ttk.Label(info, text="", style="OnCardHeading.TLabel")
+        self.username_lbl.grid(row=0, column=1, sticky="w", padx=4, pady=6)
+        ttk.Label(info, text="Account Created:").grid(row=0, column=2, sticky="w", padx=4, pady=6)
+        self.created_lbl = ttk.Label(info, text="", style="OnCardMuted.TLabel")
+        self.created_lbl.grid(row=0, column=3, sticky="w", padx=4, pady=6)
+        ttk.Label(info, text="Usernames identify staff accounts and can't be changed here - "
+                              "contact another admin if yours needs to change.",
+                  style="Muted.TLabel", wraplength=480, justify="left").grid(
+            row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(8, 0))
+
+        pw = ttk.LabelFrame(right, text="Change Password", style="Card.TLabelframe", padding=14)
+        pw.pack(fill="x")
+        ttk.Label(pw, text="Current Password:").grid(row=0, column=0, sticky="w", padx=4, pady=6)
+        self.cur_pw_entry = ttk.Entry(pw, show="\u2022", width=24)
+        self.cur_pw_entry.grid(row=0, column=1, padx=4, pady=6)
+        ttk.Label(pw, text="New Password:").grid(row=1, column=0, sticky="w", padx=4, pady=6)
+        self.new_pw_entry = ttk.Entry(pw, show="\u2022", width=24)
+        self.new_pw_entry.grid(row=1, column=1, padx=4, pady=6)
+        ttk.Label(pw, text="Confirm New Password:").grid(row=2, column=0, sticky="w", padx=4, pady=6)
+        self.confirm_pw_entry = ttk.Entry(pw, show="\u2022", width=24)
+        self.confirm_pw_entry.grid(row=2, column=1, padx=4, pady=6)
+        self.pw_status_lbl = ttk.Label(pw, text="", style="Muted.TLabel")
+        self.pw_status_lbl.grid(row=3, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        ttk.Button(pw, text="Update Password", style="Primary.TButton",
+                   command=self.change_password).grid(row=1, column=2, padx=10)
+
+    def refresh(self):
+        admin = self.app.auth_mgr.get_admin(self.app.current_admin)
+        if admin is None:
+            return
+        self._admin = admin
+        self.name_lbl.configure(text=admin["username"])
+        self.username_lbl.configure(text=admin["username"])
+        self.created_lbl.configure(text=(admin["created_at"] or "")[:10])
+        self._render_picture(admin["profile_picture"] if "profile_picture" in admin.keys() else None)
+
+    def _render_picture(self, path):
+        self.pic_canvas.delete("all")
+        custom = path if path else None
+        avatar_path = assets.get_avatar("admin", self.app.current_admin, self.app.current_admin,
+                                         role="Admin", custom_path=custom)
+        from PIL import Image, ImageTk
+        img = Image.open(avatar_path).resize((self.PIC_SIZE, self.PIC_SIZE), Image.LANCZOS)
+        self._pic_photo = ImageTk.PhotoImage(img)
+        self.pic_canvas.create_image(0, 0, anchor="nw", image=self._pic_photo)
+
+    def change_photo(self):
+        path = filedialog.askopenfilename(
+            title="Choose a profile photo",
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.gif *.bmp")])
+        if not path:
+            return
+        try:
+            saved_path = assets.save_profile_photo("admin", self.app.current_admin, path)
+        except Exception as exc:
+            messagebox.showerror("Photo error", f"Could not use that image:\n{exc}")
+            return
+        self.app.auth_mgr.update_profile_picture(self.app.current_admin, saved_path)
+        self.refresh()
+
+    def change_password(self):
+        current = self.cur_pw_entry.get()
+        new = self.new_pw_entry.get()
+        confirm_new = self.confirm_pw_entry.get()
+        if not self.app.auth_mgr.verify_login(self.app.current_admin, current):
+            self.pw_status_lbl.configure(text="Current password is incorrect.", foreground=theme.DANGER)
+            return
+        if len(new.strip()) < 6:
+            self.pw_status_lbl.configure(text="New password must be at least 6 characters.",
+                                          foreground=theme.DANGER)
+            return
+        if new != confirm_new:
+            self.pw_status_lbl.configure(text="New passwords do not match.", foreground=theme.DANGER)
+            return
+        self.app.auth_mgr.change_password(self.app.current_admin, new)
+        self.cur_pw_entry.delete(0, "end")
+        self.new_pw_entry.delete(0, "end")
+        self.confirm_pw_entry.delete(0, "end")
+        self.pw_status_lbl.configure(text="Password updated successfully.", foreground=theme.SUCCESS)
 
 
 # ==========================================================================
@@ -1358,6 +2460,7 @@ class FacilityBookingApp(tk.Tk):
         self.booking_mgr = BookingManager(self.db, self.facility_mgr)
         self.maintenance_mgr = MaintenanceManager(self.db, self.facility_mgr)
         self.usage_mgr = UsageManager(self.db)
+        self.auth_mgr = AuthManager(self.db)
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1396,6 +2499,7 @@ class FacilityBookingApp(tk.Tk):
         self.maintenance_tab = MaintenanceTab(self.content, self)
         self.reports_tab = ReportsTab(self.content, self)
         self.users_tab = UserTab(self.content, self)
+        self.admin_profile_tab = AdminProfileTab(self.content, self)
 
         self._tabs = {
             "dashboard": self.dashboard_tab,
@@ -1406,6 +2510,7 @@ class FacilityBookingApp(tk.Tk):
             "maintenance": self.maintenance_tab,
             "users": self.users_tab,
             "reports": self.reports_tab,
+            "admin_profile": self.admin_profile_tab,
         }
         for frame in self._tabs.values():
             frame.grid(row=0, column=0, sticky="nsew")
@@ -1464,7 +2569,8 @@ class FacilityBookingApp(tk.Tk):
             ("maintenance", "\U0001F6E0", "Usage & Maintenance"),
             ("users", "\U0001F464", "Manage Users"),
             ("reports", "\U0001F4CA", "Reports"),
-            
+            ("admin_profile", "\U0001F9D1", "My Profile"),
+
         ]
         self._nav_items = {}
         for key, icon, label in nav_defs:
@@ -1518,7 +2624,10 @@ if __name__ == "__main__":
         login.mainloop()
         if not login.authenticated:
             break
-        app = FacilityBookingApp(current_admin=login.username)
+        if login.login_role == "student":
+            app = StudentApp(current_student=login.student_user)
+        else:
+            app = FacilityBookingApp(current_admin=login.username)
         app.mainloop()
         if not app.logout_requested:
             break
