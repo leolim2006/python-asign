@@ -353,3 +353,138 @@ def toggle_mode(root=None):
 
 def is_dark():
     return AppTheme.MODE == "dark"
+
+
+# ==========================================================================
+# Live re-colouring (no UI rebuild)
+# ==========================================================================
+# Plain tk widgets (Frame/Label/Canvas/...) bake their colours in as literal
+# strings at creation time, so switching `AppTheme`'s attributes alone does
+# nothing to widgets already on screen - that's why the app used to call
+# `_build_ui()` again after every toggle. That rebuild is a "hard refresh":
+# it drops scroll position, in-progress form input, table selection, etc.
+#
+# `live_recolor()` instead walks the *existing* widget tree exactly once and
+# swaps each widget's colour options directly: for every colour a widget is
+# currently using, look up which palette key that colour belongs to in the
+# *old* palette, and set that option to the *new* palette's value for the
+# same key. ttk widgets are skipped entirely here - they already repaint
+# from `AppTheme.apply()`/the style system, and forcing an instance-level
+# colour override on one (e.g. a ttk.Button) can make it stop drawing its
+# text altogether, which is worse than not recolouring it live.
+#
+# Sidebar colours and the status/condition/stat-accent colours are shared
+# between LIGHT and DARK on purpose (see _SIDEBAR_SHARED/_ACCENTS_SHARED
+# above) so they never need to change - they're deliberately excluded from
+# the lookup below so a colour like pure white (used both as LIGHT's SURFACE
+# and as the shared SIDEBAR_TEXT_ACTIVE) always resolves to the one that
+# actually changes between modes.
+_COLOR_OPTIONS = (
+    "bg", "fg", "background", "foreground",
+    "activebackground", "activeforeground",
+    "highlightbackground", "highlightcolor",
+    "selectcolor", "disabledforeground",
+    "insertbackground", "readonlybackground", "troughcolor",
+)
+
+_CANVAS_ITEM_OPTIONS = ("fill", "outline", "activefill", "activeoutline")
+
+_NON_SHARED_KEYS = [k for k in _PALETTE_KEYS if k not in _SIDEBAR_SHARED]
+
+
+def _reverse_palette(mode):
+    palette = DARK if mode == "dark" else LIGHT
+    reverse = {}
+    for key in _NON_SHARED_KEYS:
+        value = palette.get(key)
+        if isinstance(value, str):
+            reverse[value.lower()] = key
+    return reverse
+
+
+def _recolor_widget(widget, reverse, new_palette):
+    import tkinter as _tk
+    from tkinter import ttk as _ttk
+
+    if isinstance(widget, _ttk.Widget):
+        # ttk widgets (Button, Entry, Combobox, Treeview, ...) already
+        # repaint from the style system via AppTheme.apply()/set_mode() -
+        # forcing an instance-level "foreground"/"background" override here
+        # bypasses that and can silently drop the widget's text rendering
+        # (seen on ttk.Button - the label stops drawing). Treeview row tags
+        # are the one thing styles can't reach, so that's still refreshed.
+        if isinstance(widget, _ttk.Treeview):
+            AppTheme.style_treeview_tags(widget)
+        return
+
+    try:
+        current = widget.configure()
+    except Exception:
+        current = None
+
+    if current is not None:
+        changes = {}
+        for opt in _COLOR_OPTIONS:
+            if opt not in current:
+                continue
+            try:
+                value = str(widget.cget(opt))
+            except Exception:
+                continue
+            key = reverse.get(value.lower())
+            if key:
+                changes[opt] = new_palette[key]
+        if changes:
+            try:
+                widget.configure(**changes)
+            except Exception:
+                pass
+
+    if isinstance(widget, _tk.Canvas):
+        for item in widget.find_all():
+            changes = {}
+            for opt in _CANVAS_ITEM_OPTIONS:
+                try:
+                    value = widget.itemcget(item, opt)
+                except Exception:
+                    continue
+                if not value:
+                    continue
+                key = reverse.get(str(value).lower())
+                if key:
+                    changes[opt] = new_palette[key]
+            if changes:
+                try:
+                    widget.itemconfigure(item, **changes)
+                except Exception:
+                    pass
+
+    # Treeviews colour their rows via tags rather than widget options.
+    try:
+        from tkinter import ttk as _ttk
+        if isinstance(widget, _ttk.Treeview):
+            AppTheme.style_treeview_tags(widget)
+    except Exception:
+        pass
+
+
+def live_recolor(root, old_mode, new_mode):
+    """Re-colour `root` and every descendant in place, without destroying or
+    rebuilding any widget. Call this *after* `set_mode(new_mode, root=root)`
+    so ttk styles are already updated; this handles the plain tk widgets
+    that styles can't reach."""
+    if old_mode == new_mode:
+        return
+    reverse = _reverse_palette(old_mode)
+    new_palette = DARK if new_mode == "dark" else LIGHT
+
+    def walk(widget):
+        _recolor_widget(widget, reverse, new_palette)
+        try:
+            children = widget.winfo_children()
+        except Exception:
+            children = []
+        for child in children:
+            walk(child)
+
+    walk(root)

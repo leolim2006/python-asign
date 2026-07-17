@@ -29,7 +29,7 @@ import os
 import csv
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from database import (
@@ -40,7 +40,9 @@ import theme
 import assets
 import barcode_gen
 from id_scanner import CameraScanDialog
-from widgets import ImageCarousel, attach_row_hover, restripe, confirm, StatCard, NavItem, shadow_wrap, page_header, DateEntry, ThemeToggle
+from widgets import (ImageCarousel, attach_row_hover, restripe, confirm, StatCard, NavItem,
+                     shadow_wrap, page_header, DateEntry, ThemeToggle, ToastManager, EmptyState,
+                     BigCalendar, TimeSlotTimeline, ScrollableFrame, DateTimeRangePicker)
 
 APP_TITLE = "University Facilities Booking App"
 BASE_DIR = Path(__file__).resolve().parent
@@ -179,6 +181,11 @@ class BaseTab(ttk.Frame):
         style_new_tree(tree)
         enable_sort(tree)
 
+    def toast(self, message, kind="success"):
+        """Non-blocking notification in the corner of the window, instead of
+        a modal messagebox, for routine confirmations (saved/added/updated)."""
+        self.app.show_toast(message, kind=kind)
+
 
 # ==========================================================================
 # Reusable booking tab (used for Room / Sports / Equipment - modules a,b,c)
@@ -218,40 +225,51 @@ class BookingTab(BaseTab):
                                       font=(theme.FONT_FAMILY, 9), wraplength=200, justify="left")
         self.preview_info.pack(anchor="w", pady=(4, 0))
 
+        tk.Frame(right, bg=theme.BORDER, height=1).pack(fill="x", pady=12)
+
+        cal_header = tk.Frame(right, bg=theme.SURFACE)
+        cal_header.pack(fill="x")
+        tk.Label(cal_header, text="BOOKING CALENDAR", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                 font=(theme.FONT_FAMILY, 8, "bold")).pack(side="left", anchor="w")
+        self.cal_clear_lbl = tk.Label(cal_header, text="Show all", bg=theme.SURFACE, fg=theme.PRIMARY,
+                                       font=(theme.FONT_FAMILY, 8, "underline"), cursor="hand2")
+        self.cal_clear_lbl.bind("<Button-1>", lambda e: self._clear_calendar_filter())
+        self.cal_clear_lbl.pack(side="right")
+        self.cal_clear_lbl.pack_forget()  # only shown once a date filter is active
+
+        self._calendar_filter_date = None
+        self.booking_calendar = BigCalendar(right, on_pick=self._on_calendar_date_pick)
+        self.booking_calendar.pack(pady=(6, 4))
+        tk.Label(right, text="Dates with a dot have bookings \u2014 click one to filter the table below.",
+                 bg=theme.SURFACE, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 8),
+                 wraplength=200, justify="left").pack(anchor="w")
+
         form = ttk.LabelFrame(left, text=f"New {self.category} Booking Request",
                                style="Card.TLabelframe", padding=12)
         form.pack(fill="x", pady=(0, 10))
 
-        ttk.Label(form, text="Facility:").grid(row=0, column=0, sticky="w", padx=4, pady=5)
-        self.facility_cb = ttk.Combobox(form, state="readonly", width=28)
-        self.facility_cb.grid(row=0, column=1, padx=4, pady=5)
-        self.facility_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
+        picker_row = tk.Frame(form, bg=theme.SURFACE)
+        picker_row.pack(fill="x", pady=(0, 12))
+        ttk.Label(picker_row, text="Facility:").pack(side="left")
+        self.facility_cb = ttk.Combobox(picker_row, state="readonly", width=28)
+        self.facility_cb.pack(side="left", padx=(6, 18))
+        self.facility_cb.bind("<<ComboboxSelected>>", lambda e: self._on_facility_change())
 
-        ttk.Label(form, text="Requested by:").grid(row=0, column=2, sticky="w", padx=4, pady=5)
-        self.user_cb = ttk.Combobox(form, state="readonly", width=22)
-        self.user_cb.grid(row=0, column=3, padx=4, pady=5)
+        ttk.Label(picker_row, text="Requested by:").pack(side="left")
+        self.user_cb = ttk.Combobox(picker_row, state="readonly", width=22)
+        self.user_cb.pack(side="left", padx=(6, 0))
 
-        ttk.Label(form, text="Date:").grid(row=1, column=0, sticky="w", padx=4, pady=5)
-        self.date_entry = DateEntry(form, order="ymd", width=12)
-        self.date_entry.insert(0, date.today().isoformat())
-        self.date_entry.grid(row=1, column=1, sticky="w", padx=4, pady=5)
+        self.picker = DateTimeRangePicker(form, timeline_height=220)
+        self.picker.pack(fill="both", expand=True)
+        self.picker.set_booked_provider(self._booked_ranges_for)
 
-        ttk.Label(form, text="Start (HH:MM):").grid(row=1, column=2, sticky="w", padx=4, pady=5)
-        self.start_entry = ttk.Entry(form, width=10)
-        self.start_entry.insert(0, "09:00")
-        self.start_entry.grid(row=1, column=3, sticky="w", padx=4, pady=5)
-
-        ttk.Label(form, text="End (HH:MM):").grid(row=1, column=4, sticky="w", padx=4, pady=5)
-        self.end_entry = ttk.Entry(form, width=10)
-        self.end_entry.insert(0, "10:00")
-        self.end_entry.grid(row=1, column=5, sticky="w", padx=4, pady=5)
-
-        ttk.Label(form, text="Purpose:").grid(row=2, column=0, sticky="w", padx=4, pady=5)
-        self.purpose_entry = ttk.Entry(form, width=50)
-        self.purpose_entry.grid(row=2, column=1, columnspan=3, sticky="we", padx=4, pady=5)
-
-        ttk.Button(form, text="Submit Request", style="Primary.TButton",
-                   command=self.submit_booking).grid(row=2, column=5, padx=4, pady=5, sticky="e")
+        purpose_row = tk.Frame(form, bg=theme.SURFACE)
+        purpose_row.pack(fill="x", pady=(10, 0))
+        ttk.Label(purpose_row, text="Purpose:").pack(side="left")
+        self.purpose_entry = ttk.Entry(purpose_row)
+        self.purpose_entry.pack(side="left", fill="x", expand=True, padx=(8, 10))
+        ttk.Button(purpose_row, text="Submit Request", style="Primary.TButton",
+                   command=self.submit_booking).pack(side="right")
 
         # ---- filter bar ----
         filter_bar = ttk.Frame(left)
@@ -272,6 +290,8 @@ class BookingTab(BaseTab):
                    command=self.refresh).pack(side="left", padx=(4, 0))
         ttk.Button(filter_bar, text="Refresh", style="Neutral.TButton",
                    command=self.refresh).pack(side="left", padx=6)
+        self.result_lbl = ttk.Label(filter_bar, style="Muted.TLabel", text="")
+        self.result_lbl.pack(side="right")
 
         # ---- table ----
         table_wrap = ttk.Frame(left, style="Surface.TFrame")
@@ -285,6 +305,9 @@ class BookingTab(BaseTab):
             self.tree.column(c, width=w, anchor="center" if c != "purpose" else "w")
         self.tree.pack(fill="both", expand=True)
         self._setup_tree(self.tree)
+        self._empty_state = EmptyState(
+            table_wrap, icon="\U0001F4C5", title=f"No {self.category.lower()} bookings found",
+            subtitle="Try clearing the filter/search above, or submit a new request.")
 
         # ---- action buttons ----
         actions = ttk.Frame(left)
@@ -310,6 +333,37 @@ class BookingTab(BaseTab):
         self._users = {f"{u['name']} [{u['role']}]": u["id"] for u in users}
         self.user_cb["values"] = list(self._users.keys())
 
+    def _on_calendar_date_pick(self, picked_date):
+        self._calendar_filter_date = picked_date.isoformat()
+        self.cal_clear_lbl.pack(side="right")
+        self._apply_filters()
+
+    def _clear_calendar_filter(self):
+        self._calendar_filter_date = None
+        self.cal_clear_lbl.pack_forget()
+        self._apply_filters()
+
+    def _on_facility_change(self):
+        self._update_preview()
+        if hasattr(self, "picker"):
+            self.picker.refresh_booked()
+
+    def _booked_ranges_for(self, target_date):
+        label = self.facility_cb.get()
+        if not label or label not in getattr(self, "_facilities", {}):
+            ranges = []
+        else:
+            fid = self._facilities[label]
+            ranges = [
+                (b["start_time"], b["end_time"])
+                for b in self.app.booking_mgr.list_bookings(None, None, None)
+                if b["facility_id"] == fid and b["booking_date"] == target_date
+                and b["status"] in ("Pending", "Approved")
+            ]
+        if target_date == date.today().isoformat():
+            ranges.append(("00:00", datetime.now().strftime("%H:%M")))
+        return ranges
+
     def _update_preview(self):
         label = self.facility_cb.get()
         self.preview_canvas.delete("all")
@@ -334,30 +388,56 @@ class BookingTab(BaseTab):
     def refresh(self):
         self._facility_map()
         self._user_map()
-        for row in self.tree.get_children():
-            self.tree.delete(row)
         status = self.status_filter.get()
         text = self.search_entry.get().strip()
-        for b in self.app.booking_mgr.list_bookings(self.category, status, text):
+        self._rows = self.app.booking_mgr.list_bookings(self.category, status, text)
+        self.booking_calendar.set_marked_dates(
+            date.fromisoformat(b["booking_date"]) for b in self._rows
+        )
+        self._update_preview()
+        if hasattr(self, "picker"):
+            self.picker.refresh_booked()
+        self._apply_filters()
+
+    def _apply_filters(self):
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        rows = self._rows
+        if self._calendar_filter_date:
+            rows = [b for b in rows if b["booking_date"] == self._calendar_filter_date]
+        for b in rows:
             self.tree.insert("", "end", iid=b["id"], values=(
                 b["id"], b["facility_name"], b["user_name"], b["booking_date"],
                 b["start_time"], b["end_time"], b["purpose"] or "", b["status"]
             ), tags=(tag_for_status(b["status"]),))
         restripe(self.tree)
-        self._update_preview()
+        count = len(rows)
+        if self._calendar_filter_date:
+            self.result_lbl.configure(
+                text=f"{count} booking{'s' if count != 1 else ''} on {self._calendar_filter_date}")
+        else:
+            self.result_lbl.configure(text=f"{count} booking{'s' if count != 1 else ''}")
+        if count:
+            self._empty_state.hide()
+        else:
+            self._empty_state.show()
 
     def submit_booking(self):
         fac_label = self.facility_cb.get()
         user_label = self.user_cb.get()
-        booking_date = self.date_entry.get().strip()
-        start_time = self.start_entry.get().strip()
-        end_time = self.end_entry.get().strip()
+        booking_date, start_time, end_time = self.picker.get_selection()
         purpose = self.purpose_entry.get().strip()
-        if not all((fac_label, user_label, booking_date, start_time, end_time, purpose)):
+        if not (fac_label and user_label):
+            messagebox.showwarning("Missing info", "Please choose a facility and requester first.")
+            return
+        if not (start_time and end_time):
             messagebox.showwarning(
                 "Missing info",
-                "Please fill in facility, requester, date, start time, end time, and purpose.",
+                "Please click a time slot on the timeline (click a second slot to pick a range).",
             )
+            return
+        if not purpose:
+            messagebox.showwarning("Missing info", "Please enter a purpose for this booking.")
             return
         details = (
             f"Facility: {fac_label}\nRequested by: {user_label}\n"
@@ -376,7 +456,7 @@ class BookingTab(BaseTab):
                 end_time,
                 purpose,
             )
-            messagebox.showinfo("Success", "Booking request submitted (status: Pending).")
+            self.toast("Booking request submitted (status: Pending).")
             self.purpose_entry.delete(0, "end")
             self.refresh()
             self.app.refresh_dashboard()
@@ -415,28 +495,54 @@ class BookingTab(BaseTab):
         bid = self._selected_id()
         if bid is None:
             return
+        booking = self.app.booking_mgr.get_booking(bid)
+        if booking is None:
+            return
+        lock_reason = self.app.booking_mgr.reschedule_lock_reason(booking)
+        if lock_reason:
+            messagebox.showwarning("Can't reschedule", lock_reason)
+            return
         win = tk.Toplevel(self)
         win.title("Reschedule Booking")
         win.configure(bg=theme.BG)
         win.resizable(False, False)
-        pad = dict(padx=10, pady=6)
-        ttk.Label(win, text="New date:").grid(row=0, column=0, sticky="w", **pad)
-        d = DateEntry(win, order="ymd", width=12)
-        d.insert(0, date.today().isoformat())
-        d.grid(row=0, column=1, **pad)
-        ttk.Label(win, text="New start (HH:MM):").grid(row=1, column=0, sticky="w", **pad)
-        s = ttk.Entry(win); s.insert(0, "09:00"); s.grid(row=1, column=1, **pad)
-        ttk.Label(win, text="New end (HH:MM):").grid(row=2, column=0, sticky="w", **pad)
-        e = ttk.Entry(win); e.insert(0, "10:00"); e.grid(row=2, column=1, **pad)
+
+        tk.Label(win, text=f"{booking['facility_name']} \u2014 requested by {booking['user_name']}",
+                 bg=theme.BG, fg=theme.TEXT, font=(theme.FONT_FAMILY, 10, "bold")
+                 ).pack(anchor="w", padx=16, pady=(16, 2))
+        tk.Label(win, text=f"Currently: {booking['booking_date']}  {booking['start_time']} \u2013 {booking['end_time']}",
+                 bg=theme.BG, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 9)
+                 ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        picker = DateTimeRangePicker(
+            win, timeline_height=220,
+            initial_date=date.fromisoformat(booking["booking_date"]),
+            initial_start=booking["start_time"], initial_end=booking["end_time"])
+        picker.pack(padx=16)
+
+        def booked_ranges(target_date):
+            ranges = [
+                (b["start_time"], b["end_time"])
+                for b in self.app.booking_mgr.list_bookings(None, None, None)
+                if b["facility_id"] == booking["facility_id"] and b["booking_date"] == target_date
+                and b["status"] in ("Pending", "Approved") and b["id"] != bid
+            ]
+            if target_date == date.today().isoformat():
+                ranges.append(("00:00", datetime.now().strftime("%H:%M")))
+            return ranges
+        picker.set_booked_provider(booked_ranges)
 
         def confirm_reschedule():
-            summary = (f"Move this booking to {d.get().strip()} "
-                       f"{s.get().strip()}-{e.get().strip()}?")
+            new_date, new_start, new_end = picker.get_selection()
+            if not (new_start and new_end):
+                messagebox.showwarning("Missing info", "Please pick a time slot on the timeline.")
+                return
+            summary = f"Move this booking to {new_date}\n{new_start} \u2013 {new_end}?"
             if not confirm("Confirm Reschedule", summary):
                 return
             try:
-                self.app.booking_mgr.reschedule(bid, d.get().strip(), s.get().strip(), e.get().strip())
-                messagebox.showinfo("Success", "Booking rescheduled.")
+                self.app.booking_mgr.reschedule(bid, new_date, new_start, new_end)
+                self.toast("Booking rescheduled.")
                 win.destroy()
                 self.refresh()
                 self.app.refresh_dashboard()
@@ -444,7 +550,7 @@ class BookingTab(BaseTab):
                 messagebox.showerror("Error", str(ex))
 
         ttk.Button(win, text="Confirm", style="Primary.TButton",
-                   command=confirm_reschedule).grid(row=3, column=0, columnspan=2, pady=10)
+                   command=confirm_reschedule).pack(pady=(10, 16))
 
 
 # ==========================================================================
@@ -519,8 +625,15 @@ class FacilityTab(BaseTab):
         ttk.Button(btns, text="Delete Selected", style="Danger.TButton",
                    command=self.delete_facility).pack(side="left", padx=4)
 
+        table_header = ttk.Frame(left)
+        table_header.pack(fill="x", pady=(0, 4))
+        self.result_lbl = ttk.Label(table_header, style="Muted.TLabel", text="")
+        self.result_lbl.pack(side="right")
+
+        table_wrap = ttk.Frame(left, style="Surface.TFrame")
+        table_wrap.pack(fill="both", expand=True)
         columns = ("id", "name", "category", "type", "capacity", "location", "condition", "status")
-        self.tree = ttk.Treeview(left, columns=columns, show="headings", height=14)
+        self.tree = ttk.Treeview(table_wrap, columns=columns, show="headings", height=14)
         headers = ["ID", "Name", "Category", "Type", "Cap.", "Location", "Condition", "Status"]
         widths = [40, 130, 90, 110, 50, 130, 120, 90]
         for c, h, w in zip(columns, headers, widths):
@@ -529,6 +642,9 @@ class FacilityTab(BaseTab):
         self.tree.pack(fill="both", expand=True)
         self._setup_tree(self.tree)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self._empty_state = EmptyState(
+            table_wrap, icon="\U0001F3E2", title="No facilities yet",
+            subtitle="Add your first room, sports venue, or equipment using the form above.")
 
     def _on_select(self, _event):
         sel = self.tree.selection()
@@ -572,6 +688,12 @@ class FacilityTab(BaseTab):
                 f["location"], f["condition"], f["status"]
             ), tags=(tag_for_condition(f["condition"]),))
         restripe(self.tree)
+        count = len(facilities)
+        self.result_lbl.configure(text=f"{count} facilit{'y' if count == 1 else 'ies'}")
+        if count:
+            self._empty_state.hide()
+        else:
+            self._empty_state.show()
 
         paths = [assets.get_facility_card(f) for f in facilities]
         captions = [facility_caption(f) for f in facilities]
@@ -602,7 +724,7 @@ class FacilityTab(BaseTab):
         except ValueError as exc:
             messagebox.showerror("Invalid data", str(exc))
             return
-        messagebox.showinfo("Added", f"Facility '{name}' added.")
+        self.toast(f"Facility '{name}' added.")
         self.name_entry.delete(0, "end"); self.type_entry.delete(0, "end"); self.loc_entry.delete(0, "end")
         self.refresh()
         self.app.refresh_all_booking_tabs()
@@ -667,7 +789,7 @@ class FacilityTab(BaseTab):
         except Exception as exc:
             messagebox.showerror("Upload failed", str(exc))
             return
-        messagebox.showinfo("Picture uploaded", f"Picture updated for '{f['name']}'.")
+        self.toast(f"Picture updated for '{f['name']}'.")
         self.refresh()
         self.tree.selection_set(f["id"])
         self.tree.see(f["id"])
@@ -853,8 +975,10 @@ class UserTab(BaseTab):
         self.email_entry.grid(row=0, column=5, padx=4, pady=5)
 
         ttk.Label(form, text="Student ID:").grid(row=1, column=0, padx=4, pady=5, sticky="w")
-        self.sid_entry = ttk.Entry(form, width=22)
+        self.sid_var = tk.StringVar()
+        self.sid_entry = ttk.Entry(form, width=22, textvariable=self.sid_var)
         self.sid_entry.grid(row=1, column=1, padx=4, pady=5)
+        self.sid_var.trace_add("write", self._auto_upper_sid)
         ttk.Label(form, text="format: 23WMR12345", style="Muted.TLabel").grid(
             row=1, column=1, padx=(4, 0), pady=(24, 0), sticky="w")
 
@@ -882,9 +1006,16 @@ class UserTab(BaseTab):
         ttk.Button(btns, text="Clear Form", style="Ghost.TButton",
                    command=self._clear_form).pack(side="left", padx=4)
 
+        table_header = ttk.Frame(left)
+        table_header.pack(fill="x", pady=(0, 4))
+        self.result_lbl = ttk.Label(table_header, style="Muted.TLabel", text="")
+        self.result_lbl.pack(side="right")
+
+        table_wrap = ttk.Frame(left, style="Surface.TFrame")
+        table_wrap.pack(fill="both", expand=True)
         columns = ("id", "name", "role", "email", "student_id", "expiry_date",
                    "barcode_number", "password_status")
-        self.tree = ttk.Treeview(left, columns=columns, show="headings", height=12)
+        self.tree = ttk.Treeview(table_wrap, columns=columns, show="headings", height=12)
         headers = ["ID", "Name", "Role", "Email", "Student ID", "Expiry", "Barcode No.", "Password"]
         widths = [36, 140, 75, 160, 95, 85, 100, 90]
         for c, h, w in zip(columns, headers, widths):
@@ -895,6 +1026,9 @@ class UserTab(BaseTab):
         self.tree.tag_configure("pw_set", foreground=theme.SUCCESS)
         self.tree.tag_configure("pw_unset", foreground=theme.MUTED_TEXT)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self._empty_state = EmptyState(
+            table_wrap, icon="\U0001F465", title="No users yet",
+            subtitle="Add your first user with the form above, or scan a student ID card.")
 
         showcase_outer, showcase_card = shadow_wrap(content)
         showcase_outer.pack(fill="x", pady=(14, 0))
@@ -952,6 +1086,14 @@ class UserTab(BaseTab):
 
     def _preview_typed_barcode(self):
         self._show_barcode_for(self.barcode_entry.get().strip())
+
+    def _auto_upper_sid(self, *_args):
+        current = self.sid_var.get()
+        upper = current.upper()
+        if upper != current:
+            cursor = self.sid_entry.index("insert")
+            self.sid_var.set(upper)
+            self.sid_entry.icursor(cursor)
 
     # ---- directory showcase carousel ---------------------------------------
     def _select_from_carousel(self, index):
@@ -1055,6 +1197,12 @@ class UserTab(BaseTab):
                 "Set" if has_pw else "Not set"
             ), tags=("pw_set" if has_pw else "pw_unset",))
         restripe(self.tree)
+        count = len(users)
+        self.result_lbl.configure(text=f"{count} user{'s' if count != 1 else ''}")
+        if count:
+            self._empty_state.hide()
+        else:
+            self._empty_state.show()
 
         paths = [assets.get_person_card(
                     "user", u["id"], u["name"], role=u["role"],
@@ -1088,7 +1236,7 @@ class UserTab(BaseTab):
         except ValueError as exc:
             messagebox.showerror("Invalid data", str(exc))
             return
-        messagebox.showinfo("Added", f"User '{data['name']}' added.")
+        self.toast(f"User '{data['name']}' added.")
         self._clear_form()
         self.refresh()
 
@@ -1111,7 +1259,7 @@ class UserTab(BaseTab):
         except ValueError as exc:
             messagebox.showerror("Invalid data", str(exc))
             return
-        messagebox.showinfo("Updated", "User record updated.")
+        self.toast("User record updated.")
         self.refresh()
 
     def delete_user(self):
@@ -1142,7 +1290,7 @@ class UserTab(BaseTab):
         except Exception as exc:
             messagebox.showerror("Upload failed", str(exc))
             return
-        messagebox.showinfo("Photo updated", f"Profile photo updated for '{u['name']}'.")
+        self.toast(f"Profile photo updated for '{u['name']}'.")
         self.refresh()
         self.tree.selection_set(u["id"])
         self.tree.see(u["id"])
@@ -1156,7 +1304,7 @@ class UserTab(BaseTab):
 
     def _do_set_password(self, user_id, name, new_password):
         self.app.user_mgr.set_password(user_id, new_password)  # raises ValueError if too short
-        messagebox.showinfo("Password updated", f"Password for '{name}' has been set.")
+        self.toast(f"Password for '{name}' has been set.")
         self.refresh()
         self.tree.selection_set(user_id)
         self.tree.see(user_id)
@@ -1192,12 +1340,17 @@ class MaintenanceTab(BaseTab):
                    command=self.log_issue).grid(row=1, column=4, padx=4)
 
         cols = ("id", "facility", "date", "description", "status")
-        self.maint_tree = ttk.Treeview(maint_frame, columns=cols, show="headings", height=12)
+        maint_table_wrap = ttk.Frame(maint_frame, style="Surface.TFrame")
+        maint_table_wrap.pack(fill="both", expand=True, pady=8)
+        self.maint_tree = ttk.Treeview(maint_table_wrap, columns=cols, show="headings", height=12)
         for c, h, w in zip(cols, ["ID", "Facility", "Date", "Description", "Status"], [30, 110, 80, 220, 90]):
             self.maint_tree.heading(c, text=h)
             self.maint_tree.column(c, width=w, anchor="center" if c != "description" else "w")
-        self.maint_tree.pack(fill="both", expand=True, pady=8)
+        self.maint_tree.pack(fill="both", expand=True)
         self._setup_tree(self.maint_tree)
+        self._maint_empty = EmptyState(
+            maint_table_wrap, icon="\U0001F527", title="No maintenance logs",
+            subtitle="Log an issue using the form above to start tracking repairs.")
 
         mbtns = ttk.Frame(maint_frame)
         mbtns.pack(fill="x")
@@ -1220,12 +1373,17 @@ class MaintenanceTab(BaseTab):
                    command=self.check_in).grid(row=0, column=2, padx=4)
 
         ucols = ("id", "facility", "check_in", "check_out", "notes")
-        self.usage_tree = ttk.Treeview(usage_frame, columns=ucols, show="headings", height=12)
+        usage_table_wrap = ttk.Frame(usage_frame, style="Surface.TFrame")
+        usage_table_wrap.pack(fill="both", expand=True, pady=8)
+        self.usage_tree = ttk.Treeview(usage_table_wrap, columns=ucols, show="headings", height=12)
         for c, h, w in zip(ucols, ["ID", "Facility", "Check In", "Check Out", "Notes"], [30, 110, 140, 140, 120]):
             self.usage_tree.heading(c, text=h)
             self.usage_tree.column(c, width=w, anchor="center")
-        self.usage_tree.pack(fill="both", expand=True, pady=8)
+        self.usage_tree.pack(fill="both", expand=True)
         self._setup_tree(self.usage_tree)
+        self._usage_empty = EmptyState(
+            usage_table_wrap, icon="\U0001F550", title="No usage logs",
+            subtitle="Check in to a facility above to start a usage log.")
 
         ttk.Button(usage_frame, text="Check Out Selected", style="Neutral.TButton",
                    command=self.check_out).pack(anchor="w")
@@ -1240,19 +1398,23 @@ class MaintenanceTab(BaseTab):
         self._facility_map()
         for row in self.maint_tree.get_children():
             self.maint_tree.delete(row)
-        for m in self.app.maintenance_mgr.list_logs():
+        maint_logs = self.app.maintenance_mgr.list_logs()
+        for m in maint_logs:
             self.maint_tree.insert("", "end", iid=m["id"], values=(
                 m["id"], m["facility_name"], m["log_date"], m["description"] or "", m["status"]
             ))
         restripe(self.maint_tree)
+        (self._maint_empty.hide if maint_logs else self._maint_empty.show)()
 
         for row in self.usage_tree.get_children():
             self.usage_tree.delete(row)
-        for u in self.app.usage_mgr.list_logs():
+        usage_logs = self.app.usage_mgr.list_logs()
+        for u in usage_logs:
             self.usage_tree.insert("", "end", iid=u["id"], values=(
                 u["id"], u["facility_name"], u["check_in"] or "", u["check_out"] or "", u["notes"] or ""
             ))
         restripe(self.usage_tree)
+        (self._usage_empty.hide if usage_logs else self._usage_empty.show)()
 
     def log_issue(self):
         label = self.facility_cb.get()
@@ -1445,7 +1607,7 @@ class ReportsTab(BaseTab):
                 writer.writerow([b["id"], b["facility_name"], b["category"], b["user_name"],
                                   b["booking_date"], b["start_time"], b["end_time"],
                                   b["purpose"], b["status"]])
-        messagebox.showinfo("Exported", f"Bookings exported to:\n{path}")
+        self.toast(f"Bookings exported to: {path}")
 
 
 # ==========================================================================
@@ -1593,8 +1755,10 @@ class LoginWindow(tk.Tk):
 
         tk.Label(f, text="Student ID", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
-        self.sid_entry = ttk.Entry(f, width=30)
+        self.sid_var = tk.StringVar()
+        self.sid_entry = ttk.Entry(f, width=30, textvariable=self.sid_var)
         self.sid_entry.pack(pady=(3, 14), fill="x")
+        self.sid_var.trace_add("write", self._auto_upper_sid)
 
         tk.Label(f, text="Password", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w")
@@ -1621,6 +1785,14 @@ class LoginWindow(tk.Tk):
 
         self.sid_entry.bind("<Return>", lambda e: self.spassword_entry.focus_set())
         self.spassword_entry.bind("<Return>", lambda e: self._attempt_student_login())
+
+    def _auto_upper_sid(self, *_args):
+        current = self.sid_var.get()
+        upper = current.upper()
+        if upper != current:
+            cursor = self.sid_entry.index("insert")
+            self.sid_var.set(upper)
+            self.sid_entry.icursor(cursor)
 
     def _toggle_spw(self):
         self._show_spw = not self._show_spw
@@ -1729,39 +1901,62 @@ class StudentBookingTab(BaseTab):
         form = ttk.LabelFrame(left, text="New Booking Request", style="Card.TLabelframe", padding=12)
         form.pack(fill="x", pady=(0, 10))
 
-        ttk.Label(form, text="Category:").grid(row=0, column=0, sticky="w", padx=4, pady=5)
-        self.category_cb = ttk.Combobox(form, state="readonly", width=14,
+        picker_row = tk.Frame(form, bg=theme.SURFACE)
+        picker_row.pack(fill="x", pady=(0, 12))
+        tk.Label(picker_row, text="Category:", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9)).pack(side="left")
+        self.category_cb = ttk.Combobox(picker_row, state="readonly", width=14,
                                          values=["Room", "Sports", "Equipment"])
         self.category_cb.set("Room")
-        self.category_cb.grid(row=0, column=1, padx=4, pady=5)
+        self.category_cb.pack(side="left", padx=(6, 18))
         self.category_cb.bind("<<ComboboxSelected>>", lambda e: self._facility_map())
 
-        ttk.Label(form, text="Facility:").grid(row=0, column=2, sticky="w", padx=4, pady=5)
-        self.facility_cb = ttk.Combobox(form, state="readonly", width=26)
-        self.facility_cb.grid(row=0, column=3, padx=4, pady=5)
-        self.facility_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
+        tk.Label(picker_row, text="Facility:", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9)).pack(side="left")
+        self.facility_cb = ttk.Combobox(picker_row, state="readonly", width=32)
+        self.facility_cb.pack(side="left", padx=(6, 0))
+        self.facility_cb.bind("<<ComboboxSelected>>", lambda e: self._on_facility_change())
 
-        ttk.Label(form, text="Date:").grid(row=1, column=0, sticky="w", padx=4, pady=5)
-        self.date_entry = DateEntry(form, order="ymd", width=12)
-        self.date_entry.insert(0, date.today().isoformat())
-        self.date_entry.grid(row=1, column=1, sticky="w", padx=4, pady=5)
+        steps = tk.Frame(form, bg=theme.SURFACE)
+        steps.pack(fill="both", expand=True)
 
-        ttk.Label(form, text="Start (HH:MM):").grid(row=1, column=2, sticky="w", padx=4, pady=5)
-        self.start_entry = ttk.Entry(form, width=10)
-        self.start_entry.insert(0, "09:00")
-        self.start_entry.grid(row=1, column=3, sticky="w", padx=4, pady=5)
+        cal_col = tk.Frame(steps, bg=theme.SURFACE)
+        cal_col.pack(side="left", padx=(0, 20), anchor="n")
+        tk.Label(cal_col, text="1. Pick a date", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w", pady=(0, 6))
+        self.calendar = BigCalendar(cal_col, on_pick=self._on_date_pick)
+        self.calendar.pack()
 
-        ttk.Label(form, text="End (HH:MM):").grid(row=1, column=4, sticky="w", padx=4, pady=5)
-        self.end_entry = ttk.Entry(form, width=10)
-        self.end_entry.insert(0, "10:00")
-        self.end_entry.grid(row=1, column=5, sticky="w", padx=4, pady=5)
+        time_col = tk.Frame(steps, bg=theme.SURFACE)
+        time_col.pack(side="left", fill="both", expand=True)
+        tk.Label(time_col, text="2. Pick a time \u2014 click a slot, then click again to set the end",
+                 bg=theme.SURFACE, fg=theme.TEXT, font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w", pady=(0, 6))
 
-        ttk.Label(form, text="Purpose:").grid(row=2, column=0, sticky="w", padx=4, pady=5)
-        self.purpose_entry = ttk.Entry(form, width=60)
-        self.purpose_entry.grid(row=2, column=1, columnspan=4, sticky="we", padx=4, pady=5)
+        legend = tk.Frame(time_col, bg=theme.SURFACE)
+        legend.pack(anchor="w", pady=(0, 6))
+        for color, text in ((theme.SURFACE, "Available"), (theme.PRIMARY, "Selected"), (theme.NEUTRAL, "Booked")):
+            sw = tk.Frame(legend, bg=color, width=12, height=12, highlightthickness=1,
+                          highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
+            sw.pack(side="left", padx=(0, 4))
+            sw.pack_propagate(False)
+            tk.Label(legend, text=text, bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                     font=(theme.FONT_FAMILY, 8)).pack(side="left", padx=(0, 12))
 
-        ttk.Button(form, text="Submit Request", style="Primary.TButton",
-                   command=self.submit_booking).grid(row=2, column=5, padx=4, pady=5, sticky="e")
+        self.timeline = TimeSlotTimeline(time_col, on_range_pick=lambda s, e: self._update_selection_label())
+        self.timeline.pack(fill="both", expand=True)
+
+        self.selection_lbl = tk.Label(form, text="Select a date and time above to continue.",
+                                       bg=theme.SURFACE, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 9))
+        self.selection_lbl.pack(anchor="w", pady=(10, 0))
+
+        purpose_row = tk.Frame(form, bg=theme.SURFACE)
+        purpose_row.pack(fill="x", pady=(8, 0))
+        tk.Label(purpose_row, text="Purpose:", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9)).pack(side="left")
+        self.purpose_entry = ttk.Entry(purpose_row)
+        self.purpose_entry.pack(side="left", fill="x", expand=True, padx=(8, 10))
+        ttk.Button(purpose_row, text="Submit Request", style="Primary.TButton",
+                   command=self.submit_booking).pack(side="right")
 
         ttk.Label(left, text="My Bookings", style="SubHeading.TLabel").pack(anchor="w", pady=(8, 4))
 
@@ -1789,6 +1984,9 @@ class StudentBookingTab(BaseTab):
             self.tree.column(c, width=w, anchor="center" if c != "purpose" else "w")
         self.tree.pack(fill="both", expand=True)
         self._setup_tree(self.tree)
+        self._empty_state = EmptyState(
+            table_wrap, icon="\U0001F4C5", title="No bookings yet",
+            subtitle="Submit a booking request above to see it show up here.")
 
         actions = ttk.Frame(left)
         actions.pack(fill="x", pady=8)
@@ -1807,11 +2005,52 @@ class StudentBookingTab(BaseTab):
         if self.facility_cb.get() not in self._facilities:
             self.facility_cb.set("")
         self._update_preview()
+        self._refresh_timeline()
 
         paths = [assets.get_facility_card(f) for f in facilities]
         captions = [f["name"] for f in facilities]
         self._showcase_ids = [f["id"] for f in facilities]
         self.showcase_carousel.set_slides(paths, captions)
+
+    def _on_facility_change(self):
+        self._update_preview()
+        self._refresh_timeline()
+
+    def _on_date_pick(self, _picked_date):
+        self._refresh_timeline()
+
+    def _refresh_timeline(self):
+        if not hasattr(self, "timeline"):
+            return
+        self.timeline.clear_selection()
+        target_date = self.calendar.get_selected().isoformat()
+        past_range = [("00:00", datetime.now().strftime("%H:%M"))] \
+            if target_date == date.today().isoformat() else []
+        label = self.facility_cb.get()
+        if not label or label not in self._facilities:
+            self.timeline.set_booked(past_range)
+            self._update_selection_label()
+            return
+        fid = self._facilities[label]
+        ranges = [
+            (b["start_time"], b["end_time"])
+            for b in self.app.booking_mgr.list_bookings(None, None, None)
+            if b["facility_id"] == fid and b["booking_date"] == target_date
+            and b["status"] in ("Pending", "Approved")
+        ]
+        self.timeline.set_booked(ranges + past_range)
+        self._update_selection_label()
+
+    def _update_selection_label(self):
+        s, e = self.timeline.get_range()
+        if s and e:
+            d = self.calendar.get_selected()
+            self.selection_lbl.configure(
+                text=f"Selected: {d.strftime('%a, %d %b %Y')}  \u2022  {s} \u2013 {e}",
+                fg=theme.PRIMARY)
+        else:
+            self.selection_lbl.configure(text="Select a date and time above to continue.",
+                                          fg=theme.MUTED_TEXT)
 
     def _select_from_showcase(self, index):
         if index < len(self._showcase_ids):
@@ -1821,6 +2060,7 @@ class StudentBookingTab(BaseTab):
                 label = f"{f['name']} ({f['type']})"
                 self.facility_cb.set(label)
                 self._update_preview()
+                self._refresh_timeline()
 
     def _update_preview(self):
         label = self.facility_cb.get()
@@ -1848,6 +2088,7 @@ class StudentBookingTab(BaseTab):
         for row in self.tree.get_children():
             self.tree.delete(row)
         status = self.status_filter.get()
+        count = 0
         for b in self.app.booking_mgr.list_bookings(None, status, None):
             if b["user_id"] != self.app.student_id:
                 continue
@@ -1855,19 +2096,26 @@ class StudentBookingTab(BaseTab):
                 b["id"], b["facility_name"], b["category"], b["booking_date"],
                 b["start_time"], b["end_time"], b["purpose"] or "", b["status"]
             ), tags=(tag_for_status(b["status"]),))
+            count += 1
         restripe(self.tree)
+        (self._empty_state.hide if count else self._empty_state.show)()
 
     def submit_booking(self):
         fac_label = self.facility_cb.get()
-        booking_date = self.date_entry.get().strip()
-        start_time = self.start_entry.get().strip()
-        end_time = self.end_entry.get().strip()
-        purpose = self.purpose_entry.get().strip()
-        if not all((fac_label, booking_date, start_time, end_time, purpose)):
+        if not fac_label or fac_label not in self._facilities:
+            messagebox.showwarning("Missing info", "Please choose a facility first.")
+            return
+        booking_date = self.calendar.get_selected().isoformat()
+        start_time, end_time = self.timeline.get_range()
+        if not (start_time and end_time):
             messagebox.showwarning(
                 "Missing info",
-                "Please fill in facility, date, start time, end time, and purpose.",
+                "Please click a time slot on the timeline (click a second slot to pick a range).",
             )
+            return
+        purpose = self.purpose_entry.get().strip()
+        if not purpose:
+            messagebox.showwarning("Missing info", "Please enter a purpose for this booking.")
             return
         details = (
             f"Facility: {fac_label}\nDate: {booking_date}\n"
@@ -1885,8 +2133,9 @@ class StudentBookingTab(BaseTab):
                 end_time,
                 purpose,
             )
-            messagebox.showinfo("Success", "Booking request submitted (status: Pending).")
+            self.toast("Booking request submitted (status: Pending).")
             self.purpose_entry.delete(0, "end")
+            self._refresh_timeline()
             self.refresh()
         except ValueError as e:
             messagebox.showerror("Booking error", str(e))
@@ -1915,31 +2164,58 @@ class StudentBookingTab(BaseTab):
         bid = self._selected_id()
         if bid is None:
             return
+        booking = self.app.booking_mgr.get_booking(bid)
+        if booking is None:
+            return
+        lock_reason = self.app.booking_mgr.reschedule_lock_reason(booking)
+        if lock_reason:
+            messagebox.showwarning("Can't reschedule", lock_reason)
+            return
         win = tk.Toplevel(self)
         win.title("Reschedule Booking")
         win.configure(bg=theme.BG)
         win.resizable(False, False)
-        pad = dict(padx=10, pady=6)
-        ttk.Label(win, text="New date:").grid(row=0, column=0, sticky="w", **pad)
-        d = DateEntry(win, order="ymd", width=12)
-        d.insert(0, date.today().isoformat())
-        d.grid(row=0, column=1, **pad)
-        ttk.Label(win, text="New start (HH:MM):").grid(row=1, column=0, sticky="w", **pad)
-        s = ttk.Entry(win); s.insert(0, "09:00"); s.grid(row=1, column=1, **pad)
-        ttk.Label(win, text="New end (HH:MM):").grid(row=2, column=0, sticky="w", **pad)
-        e = ttk.Entry(win); e.insert(0, "10:00"); e.grid(row=2, column=1, **pad)
+
+        tk.Label(win, text=booking["facility_name"], bg=theme.BG, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=16, pady=(16, 2))
+        tk.Label(win, text=f"Currently: {booking['booking_date']}  {booking['start_time']} \u2013 {booking['end_time']}",
+                 bg=theme.BG, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 9)
+                 ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        picker = DateTimeRangePicker(
+            win, timeline_height=220,
+            initial_date=date.fromisoformat(booking["booking_date"]),
+            initial_start=booking["start_time"], initial_end=booking["end_time"])
+        picker.pack(padx=16)
+
+        def booked_ranges(target_date):
+            ranges = [
+                (b["start_time"], b["end_time"])
+                for b in self.app.booking_mgr.list_bookings(None, None, None)
+                if b["facility_id"] == booking["facility_id"] and b["booking_date"] == target_date
+                and b["status"] in ("Pending", "Approved") and b["id"] != bid
+            ]
+            if target_date == date.today().isoformat():
+                ranges.append(("00:00", datetime.now().strftime("%H:%M")))
+            return ranges
+        picker.set_booked_provider(booked_ranges)
 
         def do_reschedule():
+            new_date, new_start, new_end = picker.get_selection()
+            if not (new_start and new_end):
+                messagebox.showwarning("Missing info", "Please pick a time slot on the timeline.")
+                return
             try:
-                self.app.booking_mgr.reschedule(bid, d.get().strip(), s.get().strip(), e.get().strip())
+                self.app.booking_mgr.reschedule(bid, new_date, new_start, new_end)
             except ValueError as exc:
                 messagebox.showerror("Booking error", str(exc))
                 return
+            self.toast("Booking rescheduled.")
             win.destroy()
             self.refresh()
 
-        ttk.Button(win, text="Save", style="Primary.TButton", command=do_reschedule).grid(
-            row=3, column=0, columnspan=2, pady=10)
+        ttk.Button(win, text="Save", style="Primary.TButton",
+                   command=do_reschedule).pack(pady=(10, 16))
 
 
 class StudentAvailabilityTab(BaseTab):
@@ -1962,7 +2238,9 @@ class StudentAvailabilityTab(BaseTab):
                    command=self.refresh).pack(side="left", padx=8)
 
         columns = ("facility", "category", "type", "location", "capacity", "condition", "booked_slots")
-        self.tree = ttk.Treeview(self, columns=columns, show="headings", height=16)
+        table_wrap = ttk.Frame(self, style="Surface.TFrame")
+        table_wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(table_wrap, columns=columns, show="headings", height=16)
         headers = ["Facility", "Category", "Type", "Location", "Capacity", "Condition", "Booked Slots"]
         widths = [140, 90, 110, 110, 80, 130, 260]
         for c, h, w in zip(columns, headers, widths):
@@ -1970,6 +2248,9 @@ class StudentAvailabilityTab(BaseTab):
             self.tree.column(c, width=w, anchor="center" if c != "booked_slots" else "w")
         self.tree.pack(fill="both", expand=True)
         self._setup_tree(self.tree)
+        self._empty_state = EmptyState(
+            table_wrap, icon="\U0001F3E2", title="No facilities in this category",
+            subtitle="Try a different category.")
 
     def refresh(self):
         for row in self.tree.get_children():
@@ -1991,6 +2272,7 @@ class StudentAvailabilityTab(BaseTab):
                 f["capacity"], f["condition"], booked_text
             ), tags=(tag_for_condition(f["condition"]),))
         restripe(self.tree)
+        (self._empty_state.hide if facilities else self._empty_state.show)()
 
 
 class StudentProfileTab(BaseTab):
@@ -2147,7 +2429,7 @@ class StudentProfileTab(BaseTab):
         except ValueError as exc:
             messagebox.showerror("Profile error", str(exc))
             return
-        messagebox.showinfo("Saved", "Your profile has been updated.")
+        self.toast("Your profile has been updated.")
         self.refresh()
 
     def change_password(self):
@@ -2193,8 +2475,39 @@ class StudentApp(tk.Tk):
         self.facility_mgr = FacilityManager(self.db)
         self.booking_mgr = BookingManager(self.db, self.facility_mgr)
 
+        self._toasts = ToastManager(self)
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._due_check_job = None
+        self._check_due_bookings()
+
+    def show_toast(self, message, kind="success"):
+        self._toasts.show(message, kind=kind)
+
+    def _check_due_bookings(self):
+        """Runs every 30s off the real clock: any of this student's
+        'Approved' bookings whose end time has passed get auto-marked
+        'Completed', with a toast per booking so it isn't a silent change."""
+        try:
+            completed = self.booking_mgr.auto_complete_due_bookings(user_id=self.student_id)
+        except Exception:
+            completed = []
+        for b in completed:
+            self.show_toast(
+                f"'{b['facility_name']}' booking on {b['booking_date']} "
+                f"({b['start_time']}\u2013{b['end_time']}) is now Completed \u2014 time's up.",
+                kind="info")
+        if completed and hasattr(self, "book_tab"):
+            self.book_tab.refresh()
+        self._due_check_job = self.after(30000, self._check_due_bookings)
+
+    def _cancel_due_check(self):
+        if self._due_check_job:
+            try:
+                self.after_cancel(self._due_check_job)
+            except Exception:
+                pass
+            self._due_check_job = None
 
     def _build_ui(self):
         for child in self.winfo_children():
@@ -2217,9 +2530,13 @@ class StudentApp(tk.Tk):
         self.content.grid_rowconfigure(0, weight=1)
         self.content.grid_columnconfigure(0, weight=1)
 
-        self.book_tab = StudentBookingTab(self.content, self)
-        self.availability_tab = StudentAvailabilityTab(self.content, self)
-        self.profile_tab = StudentProfileTab(self.content, self)
+        self._content_scroll = ScrollableFrame(self.content, bg=theme.BG)
+        self._content_scroll.grid(row=0, column=0, sticky="nsew")
+        tabs_parent = self._content_scroll.body
+
+        self.book_tab = StudentBookingTab(tabs_parent, self)
+        self.availability_tab = StudentAvailabilityTab(tabs_parent, self)
+        self.profile_tab = StudentProfileTab(tabs_parent, self)
 
         self._tabs = {
             "book": self.book_tab,
@@ -2228,6 +2545,8 @@ class StudentApp(tk.Tk):
         }
         for frame in self._tabs.values():
             frame.grid(row=0, column=0, sticky="nsew")
+        tabs_parent.grid_rowconfigure(0, weight=1)
+        tabs_parent.grid_columnconfigure(0, weight=1)
 
         self.show_tab(self._current_tab_key)
 
@@ -2251,8 +2570,11 @@ class StudentApp(tk.Tk):
         return topbar
 
     def _on_theme_toggle(self, is_dark):
-        theme.set_mode("dark" if is_dark else "light", root=self)
-        self._build_ui()
+        old_mode = theme.AppTheme.MODE
+        new_mode = "dark" if is_dark else "light"
+        theme.set_mode(new_mode, root=self)
+        theme.live_recolor(self, old_mode, new_mode)
+        self._theme_label.configure(text="Dark Mode" if is_dark else "Light Mode")
 
     def _build_sidebar(self):
         sidebar = tk.Frame(self, bg=theme.SIDEBAR_BG, width=220)
@@ -2306,12 +2628,14 @@ class StudentApp(tk.Tk):
 
     def _request_logout(self):
         if confirm("Log Out", "Are you sure you want to log out?"):
+            self._cancel_due_check()
             self.logout_requested = True
             self.db.close()
             self.destroy()
 
     def _on_close(self):
         if confirm("Exit Application", "Are you sure you want to exit?"):
+            self._cancel_due_check()
             self.db.close()
             self.destroy()
 
@@ -2462,14 +2786,47 @@ class FacilityBookingApp(tk.Tk):
         self.usage_mgr = UsageManager(self.db)
         self.auth_mgr = AuthManager(self.db)
 
+        self._toasts = ToastManager(self)
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._due_check_job = None
+        self._check_due_bookings()
+
+    def show_toast(self, message, kind="success"):
+        self._toasts.show(message, kind=kind)
+
+    def _check_due_bookings(self):
+        """Runs every 30s off the real clock: any 'Approved' booking whose
+        end time has passed - across every student and facility - gets
+        auto-marked 'Completed', with a toast per booking so admin sees it
+        happen instead of the status silently changing underneath them."""
+        try:
+            completed = self.booking_mgr.auto_complete_due_bookings()
+        except Exception:
+            completed = []
+        for b in completed:
+            self.show_toast(
+                f"'{b['facility_name']}' booking for {b['user_name']} on {b['booking_date']} "
+                f"({b['start_time']}\u2013{b['end_time']}) is now Completed \u2014 time's up.",
+                kind="info")
+        if completed:
+            self.refresh_all_booking_tabs()
+            self.refresh_dashboard()
+        self._due_check_job = self.after(30000, self._check_due_bookings)
+
+    def _cancel_due_check(self):
+        if self._due_check_job:
+            try:
+                self.after_cancel(self._due_check_job)
+            except Exception:
+                pass
+            self._due_check_job = None
 
     # ---- (re)builds the whole window body -------------------------------
     def _build_ui(self):
-        """Builds the sidebar + topbar + tabs. Called once at startup and
-        again after a light/dark mode switch, since plain tk widgets bake
-        their colours in at creation time and can't just be recoloured."""
+        """Builds the sidebar + topbar + tabs. Called once at startup only -
+        a light/dark mode switch now recolours the existing widgets in place
+        (see `theme.live_recolor`) instead of rebuilding anything."""
         for child in self.winfo_children():
             child.destroy()
 
@@ -2490,16 +2847,20 @@ class FacilityBookingApp(tk.Tk):
         self.content.grid_rowconfigure(0, weight=1)
         self.content.grid_columnconfigure(0, weight=1)
 
-        self.dashboard_tab = DashboardTab(self.content, self)
-        self.room_tab = BookingTab(self.content, self, "Room", ["Lecture Hall", "Classroom", "Lab"])
-        self.sports_tab = BookingTab(self.content, self, "Sports", ["Gym", "Court", "Pool", "Field"])
-        self.equipment_tab = BookingTab(self.content, self, "Equipment",
+        self._content_scroll = ScrollableFrame(self.content, bg=theme.BG)
+        self._content_scroll.grid(row=0, column=0, sticky="nsew")
+        tabs_parent = self._content_scroll.body
+
+        self.dashboard_tab = DashboardTab(tabs_parent, self)
+        self.room_tab = BookingTab(tabs_parent, self, "Room", ["Lecture Hall", "Classroom", "Lab"])
+        self.sports_tab = BookingTab(tabs_parent, self, "Sports", ["Gym", "Court", "Pool", "Field"])
+        self.equipment_tab = BookingTab(tabs_parent, self, "Equipment",
                                          ["Projector", "Laptop", "Lab Instrument"])
-        self.facility_tab = FacilityTab(self.content, self)
-        self.maintenance_tab = MaintenanceTab(self.content, self)
-        self.reports_tab = ReportsTab(self.content, self)
-        self.users_tab = UserTab(self.content, self)
-        self.admin_profile_tab = AdminProfileTab(self.content, self)
+        self.facility_tab = FacilityTab(tabs_parent, self)
+        self.maintenance_tab = MaintenanceTab(tabs_parent, self)
+        self.reports_tab = ReportsTab(tabs_parent, self)
+        self.users_tab = UserTab(tabs_parent, self)
+        self.admin_profile_tab = AdminProfileTab(tabs_parent, self)
 
         self._tabs = {
             "dashboard": self.dashboard_tab,
@@ -2514,6 +2875,8 @@ class FacilityBookingApp(tk.Tk):
         }
         for frame in self._tabs.values():
             frame.grid(row=0, column=0, sticky="nsew")
+        tabs_parent.grid_rowconfigure(0, weight=1)
+        tabs_parent.grid_columnconfigure(0, weight=1)
 
         self.show_tab(self._current_tab_key)
 
@@ -2539,8 +2902,11 @@ class FacilityBookingApp(tk.Tk):
         return topbar
 
     def _on_theme_toggle(self, is_dark):
-        theme.set_mode("dark" if is_dark else "light", root=self)
-        self._build_ui()
+        old_mode = theme.AppTheme.MODE
+        new_mode = "dark" if is_dark else "light"
+        theme.set_mode(new_mode, root=self)
+        theme.live_recolor(self, old_mode, new_mode)
+        self._theme_label.configure(text="Dark Mode" if is_dark else "Light Mode")
 
     def _build_sidebar(self):
         sidebar = tk.Frame(self, bg=theme.SIDEBAR_BG, width=220)
@@ -2608,12 +2974,14 @@ class FacilityBookingApp(tk.Tk):
 
     def _request_logout(self):
         if confirm("Log Out", "Are you sure you want to log out?"):
+            self._cancel_due_check()
             self.logout_requested = True
             self.db.close()
             self.destroy()
 
     def _on_close(self):
         if confirm("Exit Application", "Are you sure you want to exit?"):
+            self._cancel_due_check()
             self.db.close()
             self.destroy()
 

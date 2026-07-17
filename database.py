@@ -468,6 +468,12 @@ class FacilityManager:
 # BOOKING MANAGER  (modules a, b, c share this engine, filtered by category)
 # --------------------------------------------------------------------------
 class BookingManager:
+    # A booking can no longer be moved to a different date/time once it's
+    # within this many hours of its (current) start time - or once it has
+    # already started/finished. Keeps people from yanking a facility out
+    # from under a booking that's effectively already underway.
+    RESCHEDULE_LOCK_HOURS = 3
+
     def __init__(self, db: Database, facility_manager: FacilityManager):
         self.db = db
         self.fm = facility_manager
@@ -476,6 +482,25 @@ class BookingManager:
     def _to_minutes(hhmm):
         h, m = map(int, hhmm.split(":"))
         return h * 60 + m
+
+    @staticmethod
+    def _booking_start_dt(booking):
+        return datetime.strptime(
+            f"{booking['booking_date']} {booking['start_time']}", "%Y-%m-%d %H:%M"
+        )
+
+    def reschedule_lock_reason(self, booking):
+        """Returns a human-readable reason this booking can no longer be
+        rescheduled, or None if it's still open to changes."""
+        if booking["status"] in ("Completed", "Cancelled"):
+            return f"This booking is already {booking['status'].lower()} and can no longer be rescheduled."
+        hours_left = (self._booking_start_dt(booking) - datetime.now()).total_seconds() / 3600
+        if hours_left < self.RESCHEDULE_LOCK_HOURS:
+            return (
+                f"This booking starts in less than {self.RESCHEDULE_LOCK_HOURS} hours "
+                "(or has already started), so it can no longer be rescheduled."
+            )
+        return None
 
     @staticmethod
     def _parse_expiry_date(expiry_date):
@@ -532,6 +557,12 @@ class BookingManager:
             raise ValueError(f"'{facility['name']}' is currently {facility['condition']} and cannot be booked.")
         if self._to_minutes(end_time) <= self._to_minutes(start_time):
             raise ValueError("End time must be after start time.")
+        try:
+            start_dt = datetime.strptime(f"{booking_date} {start_time}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            raise ValueError("Invalid date or time format.")
+        if start_dt < datetime.now():
+            raise ValueError("You can't book a date/time that has already passed.")
         if self.has_conflict(facility_id, booking_date, start_time, end_time):
             raise ValueError("This facility is already booked for the selected time slot.")
 
@@ -599,6 +630,15 @@ class BookingManager:
         booking = self.get_booking(booking_id)
         if booking is None:
             raise ValueError("Booking not found.")
+        lock_reason = self.reschedule_lock_reason(booking)
+        if lock_reason:
+            raise ValueError(lock_reason)
+        try:
+            new_start_dt = datetime.strptime(f"{booking_date} {start_time}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            raise ValueError("Invalid date or time format.")
+        if new_start_dt < datetime.now():
+            raise ValueError("You can't reschedule to a date/time that has already passed.")
         self._assert_user_card_active(booking["user_id"])
         if self.has_conflict(booking["facility_id"], booking_date, start_time, end_time,
                               ignore_booking_id=booking_id):
@@ -611,6 +651,44 @@ class BookingManager:
 
     def cancel_booking(self, booking_id):
         self.update_status(booking_id, "Cancelled")
+
+    def auto_complete_due_bookings(self, user_id=None):
+        """Marks 'Approved' bookings 'Completed' as soon as their end time is
+        in the past, checked against the real system clock - no reminders,
+        schedulers, or extra services involved, just a plain datetime
+        comparison each time this is called.
+
+        Pass `user_id` to only touch (and only report back) that user's own
+        bookings, which is what the student app uses so a session only ever
+        notifies about that student's bookings. Admin calls this with no
+        filter so every overdue booking system-wide gets closed out.
+
+        Returns the list of bookings that were just completed (with facility
+        and requester names joined in) so the caller can show a notification.
+        """
+        now = datetime.now()
+        today = now.date().isoformat()
+        now_hhmm = now.strftime("%H:%M")
+        query = """
+            SELECT b.*, f.name AS facility_name, u.name AS user_name
+            FROM bookings b
+            JOIN facilities f ON f.id = b.facility_id
+            JOIN users u ON u.id = b.user_id
+            WHERE b.status='Approved'
+              AND (b.booking_date < ? OR (b.booking_date = ? AND b.end_time <= ?))
+        """
+        params = [today, today, now_hhmm]
+        if user_id is not None:
+            query += " AND b.user_id=?"
+            params.append(user_id)
+        due = self.db.conn.execute(query, params).fetchall()
+        if due:
+            self.db.conn.executemany(
+                "UPDATE bookings SET status='Completed' WHERE id=?",
+                [(row["id"],) for row in due],
+            )
+            self.db.conn.commit()
+        return due
 
     def upcoming_bookings(self, days_ahead=1):
         """Extra feature: bookings starting within the next `days_ahead` day(s) -> for reminders."""

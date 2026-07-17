@@ -9,6 +9,12 @@ Reusable UI widgets shared across tabs:
                        the mouse cursor, without disturbing its other tags.
   * confirm          - a small wrapper around messagebox.askyesno so every
                        call site reads the same way.
+  * ToastManager     - non-blocking "toast" notifications (success/info/
+                       warning/error) that slide in near the top-right of a
+                       window and dismiss themselves, instead of a modal
+                       messagebox stealing focus for routine confirmations.
+  * EmptyState       - a friendly placeholder overlay for a Treeview's
+                       container when a table has zero rows.
 """
 
 import calendar
@@ -24,6 +30,150 @@ def confirm(title, message, danger=False):
     """Uniform yes/no confirmation prompt used before every state-changing action."""
     icon = "warning" if danger else "question"
     return messagebox.askyesno(title, message, icon=icon)
+
+
+# ==========================================================================
+# Toast notifications
+# ==========================================================================
+class Toast(tk.Toplevel):
+    """
+    A single self-dismissing notification card, borderless and positioned
+    near the top-right corner of `parent`. Prefer `ToastManager.show()` /
+    an app's `show_toast()` over constructing this directly, since the
+    manager handles stacking multiple toasts and reflowing them as each
+    one closes.
+    """
+
+    DURATION_MS = 3200
+    WIDTH = 300
+
+    _KIND_STYLE = {
+        "success": ("SUCCESS", "\u2713"),
+        "error": ("DANGER", "\u2715"),
+        "warning": (None, "\u26A0"),   # amber isn't in the palette dict - set directly below
+        "info": ("PRIMARY", "\u2139"),
+    }
+
+    def __init__(self, parent, message, kind="success", index=0, on_close=None):
+        super().__init__(parent)
+        self.parent = parent
+        self.on_close = on_close
+        self.overrideredirect(True)
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        accent_key, icon = self._KIND_STYLE.get(kind, self._KIND_STYLE["info"])
+        accent = "#f79009" if kind == "warning" else getattr(theme, accent_key or "PRIMARY")
+
+        card = tk.Frame(self, bg=theme.SURFACE, highlightthickness=1,
+                         highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
+        card.pack(fill="both", expand=True)
+
+        stripe = tk.Frame(card, bg=accent, width=4)
+        stripe.pack(side="left", fill="y")
+
+        body = tk.Frame(card, bg=theme.SURFACE)
+        body.pack(side="left", fill="both", expand=True, padx=(10, 24), pady=10)
+
+        top = tk.Frame(body, bg=theme.SURFACE)
+        top.pack(fill="x", anchor="w")
+        tk.Label(top, text=icon, bg=theme.SURFACE, fg=accent,
+                 font=(theme.FONT_FAMILY, 10, "bold")).pack(side="left")
+        tk.Label(top, text=message, bg=theme.SURFACE, fg=theme.TEXT, wraplength=220,
+                 justify="left", font=(theme.FONT_FAMILY, 9)).pack(side="left", padx=(8, 0))
+
+        close = tk.Label(card, text="\u2715", bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                          font=(theme.FONT_FAMILY, 8), cursor="hand2")
+        close.place(relx=1.0, rely=0.0, anchor="ne", x=-6, y=6)
+        close.bind("<Button-1>", lambda e: self._dismiss())
+
+        self.update_idletasks()
+        self.geometry(f"{self.WIDTH}x{self.winfo_reqheight()}")
+        self.reposition(index)
+        self._timer = self.after(self.DURATION_MS, self._dismiss)
+
+    def reposition(self, index):
+        """Move to the `index`-th slot in the stack (0 = closest to the top)."""
+        try:
+            h = self.winfo_height() or self.winfo_reqheight()
+            px, py = self.parent.winfo_rootx(), self.parent.winfo_rooty()
+            pw = self.parent.winfo_width()
+            x = px + pw - self.WIDTH - 24
+            y = py + 24 + index * (h + 10)
+            self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+    def _dismiss(self):
+        try:
+            self.after_cancel(self._timer)
+        except Exception:
+            pass
+        if self.on_close:
+            self.on_close(self)
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+class ToastManager:
+    """One instance per app window. Keeps a stack of active `Toast` popups
+    and reflows the remaining ones whenever one expires or is dismissed."""
+
+    def __init__(self, root):
+        self.root = root
+        self._active = []
+
+    def show(self, message, kind="success"):
+        toast = Toast(self.root, message, kind=kind, index=len(self._active),
+                       on_close=self._on_closed)
+        self._active.append(toast)
+        return toast
+
+    def _on_closed(self, toast):
+        if toast in self._active:
+            self._active.remove(toast)
+        for i, t in enumerate(self._active):
+            try:
+                t.reposition(i)
+            except Exception:
+                pass
+
+
+# ==========================================================================
+# Empty-state placeholder (for a Treeview with zero rows)
+# ==========================================================================
+class EmptyState(tk.Frame):
+    """
+    An overlay placeholder shown in place of an empty table. Construct it as
+    a child of the same container the Treeview lives in, then call `.show()`
+    from `refresh()` once you know the row count is zero, or `.hide()`
+    otherwise - it simply layers itself over the tree with `.place()`.
+    """
+
+    def __init__(self, parent, icon="\U0001F4ED", title="Nothing here yet",
+                 subtitle=""):
+        super().__init__(parent, bg=theme.SURFACE)
+        wrap = tk.Frame(self, bg=theme.SURFACE)
+        wrap.place(relx=0.5, rely=0.42, anchor="center")
+        tk.Label(wrap, text=icon, bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                 font=(theme.FONT_FAMILY, 28)).pack()
+        tk.Label(wrap, text=title, bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 11, "bold")).pack(pady=(8, 2))
+        if subtitle:
+            tk.Label(wrap, text=subtitle, bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                     wraplength=260, justify="center",
+                     font=(theme.FONT_FAMILY, 9)).pack()
+
+    def show(self):
+        self.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.lift()
+
+    def hide(self):
+        self.place_forget()
 
 
 # ==========================================================================
@@ -314,6 +464,441 @@ class DateEntry(ttk.Frame):
             return date(int(digits[4:8]), int(digits[2:4]), int(digits[0:2]))
         except ValueError:
             return None
+
+
+# ==========================================================================
+# Scrollable container (Canvas + Scrollbar), used to let the timeline below
+# scroll within a fixed height instead of stretching the whole page.
+# ==========================================================================
+class ScrollableFrame(tk.Frame):
+    """A vertically scrollable container. Put child widgets inside `.body`
+    (not the ScrollableFrame itself). Pass a pixel `height` for a fixed-size
+    panel (e.g. the booking timeline), or leave it as None to have the
+    canvas fill whatever space `.pack(fill="both", expand=True)` gives it -
+    used for a whole page's worth of content so it scrolls instead of being
+    clipped when a window is too short to show everything at once."""
+
+    def __init__(self, parent, height=None, bg=None):
+        bg = bg or theme.SURFACE
+        super().__init__(parent, bg=bg)
+        canvas_kwargs = {"bg": bg, "highlightthickness": 0}
+        if height is not None:
+            canvas_kwargs["height"] = height
+        self.canvas = tk.Canvas(self, **canvas_kwargs)
+        vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        self.body = tk.Frame(self.canvas, bg=bg)
+        self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+
+        self.body.bind("<Configure>", self._on_body_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<Enter>", lambda e: self._bind_wheel())
+        self.canvas.bind("<Leave>", lambda e: self._unbind_wheel())
+        self.canvas.bind("<Destroy>", lambda e: self._unbind_wheel())
+
+    def _on_body_configure(self, _event):
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _on_canvas_configure(self, event):
+        try:
+            self.canvas.itemconfigure(self._window, width=event.width)
+        except Exception:
+            pass
+
+    def _bind_wheel(self):
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
+        self.canvas.bind_all("<Button-4>", self._on_wheel)
+        self.canvas.bind_all("<Button-5>", self._on_wheel)
+
+    def _unbind_wheel(self):
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+            self.canvas.unbind_all("<Button-4>")
+            self.canvas.unbind_all("<Button-5>")
+        except Exception:
+            pass
+
+    def _on_wheel(self, event):
+        try:
+            if getattr(event, "num", None) == 4:
+                self.canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                self.canvas.yview_scroll(1, "units")
+            else:
+                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except Exception:
+            pass
+
+
+# ==========================================================================
+# Big, always-visible month calendar for the "click a date" booking flow
+# (as opposed to _CalendarPopup, which is a small popup anchored to a
+# DateEntry's calendar button). Past dates aren't selectable - you can't
+# book a facility yesterday.
+# ==========================================================================
+class BigCalendar(tk.Frame):
+    """An embedded month calendar. Click a day to pick it; `on_pick(date)`
+    fires with the chosen `datetime.date`. Optionally mark specific dates
+    with a small dot via `set_marked_dates()`, e.g. days you already have a
+    booking on."""
+
+    def __init__(self, parent, on_pick=None, initial=None):
+        super().__init__(parent, bg=theme.SURFACE)
+        self.on_pick = on_pick
+        today = date.today()
+        initial = initial or today
+        self.view_year = initial.year
+        self.view_month = initial.month
+        self.selected = initial
+        self._marked = set()
+
+        header = tk.Frame(self, bg=theme.SURFACE)
+        header.pack(fill="x", pady=(0, 6))
+        tk.Button(header, text="\u2039", command=self._prev_month, bd=0, bg=theme.SURFACE,
+                  fg=theme.PRIMARY, activebackground=theme.NEUTRAL_HOVER, activeforeground=theme.PRIMARY,
+                  font=(theme.FONT_FAMILY, 13, "bold"), cursor="hand2", relief="flat").pack(side="left")
+        self.title_lbl = tk.Label(header, text="", bg=theme.SURFACE, fg=theme.TEXT,
+                                   font=(theme.FONT_FAMILY, 11, "bold"), width=16)
+        self.title_lbl.pack(side="left", expand=True)
+        tk.Button(header, text="\u203a", command=self._next_month, bd=0, bg=theme.SURFACE,
+                  fg=theme.PRIMARY, activebackground=theme.NEUTRAL_HOVER, activeforeground=theme.PRIMARY,
+                  font=(theme.FONT_FAMILY, 13, "bold"), cursor="hand2", relief="flat").pack(side="right")
+
+        grid = tk.Frame(self, bg=theme.SURFACE)
+        grid.pack()
+        for i, d in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            tk.Label(grid, text=d, width=4, bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                     font=(theme.FONT_FAMILY, 8, "bold")).grid(row=0, column=i, pady=(0, 6))
+
+        self._day_cells = []
+        for r in range(1, 7):
+            row_cells = []
+            for c in range(7):
+                lbl = tk.Label(grid, text="", width=4, bg=theme.SURFACE, fg=theme.TEXT,
+                                font=(theme.FONT_FAMILY, 10), cursor="hand2")
+                lbl.grid(row=r, column=c, ipady=8, padx=1, pady=1)
+                row_cells.append(lbl)
+            self._day_cells.append(row_cells)
+
+        self._render()
+
+    def get_selected(self):
+        return self.selected
+
+    def set_selected(self, picked_date):
+        self.selected = picked_date
+        self.view_year, self.view_month = picked_date.year, picked_date.month
+        self._render()
+
+    def set_marked_dates(self, dates_iterable):
+        self._marked = set(dates_iterable)
+        self._render()
+
+    def _prev_month(self):
+        self.view_month -= 1
+        if self.view_month == 0:
+            self.view_month, self.view_year = 12, self.view_year - 1
+        self._render()
+
+    def _next_month(self):
+        self.view_month += 1
+        if self.view_month == 13:
+            self.view_month, self.view_year = 1, self.view_year + 1
+        self._render()
+
+    def _render(self):
+        self.title_lbl.configure(text=f"{calendar.month_name[self.view_month]} {self.view_year}")
+        weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(self.view_year, self.view_month)
+        today = date.today()
+        for r in range(6):
+            week = weeks[r] if r < len(weeks) else [0] * 7
+            for c in range(7):
+                day = week[c]
+                lbl = self._day_cells[r][c]
+                lbl.unbind("<Button-1>")
+                lbl.unbind("<Enter>")
+                lbl.unbind("<Leave>")
+                if day == 0:
+                    lbl.configure(text="", bg=theme.SURFACE)
+                    continue
+                this_date = date(self.view_year, self.view_month, day)
+                is_past = this_date < today
+                is_selected = this_date == self.selected
+                is_today = this_date == today
+                marker = "\u2022" if this_date in self._marked else ""
+                bg = theme.PRIMARY if is_selected else (theme.NEUTRAL if is_today else theme.SURFACE)
+                fg = "white" if is_selected else (theme.MUTED_TEXT if is_past else theme.TEXT)
+                lbl.configure(text=f"{day}\n{marker}" if marker else str(day), bg=bg, fg=fg,
+                              cursor="hand2" if not is_past else "arrow")
+                if not is_past:
+                    lbl.bind("<Button-1>", lambda e, d=this_date: self._pick(d))
+                    if not is_selected:
+                        lbl.bind("<Enter>", lambda e, w=lbl: w.configure(bg=theme.NEUTRAL_HOVER))
+                        lbl.bind("<Leave>", lambda e, w=lbl, b=bg: w.configure(bg=b))
+
+    def _pick(self, picked_date):
+        self.selected = picked_date
+        self._render()
+        if self.on_pick:
+            self.on_pick(picked_date)
+
+
+# ==========================================================================
+# Click-to-book time slot timeline - the "click click, done" alternative to
+# typing start/end times by hand. Click a free slot to start a range, click
+# another free slot to finish it (everything in between must also be free);
+# hovering after picking a start previews the range before you commit to it.
+# ==========================================================================
+class TimeSlotTimeline(tk.Frame):
+    SLOT_MINUTES = 30
+
+    def __init__(self, parent, start_hour=7, end_hour=22, on_range_pick=None, height=300):
+        super().__init__(parent, bg=theme.SURFACE)
+        self.start_hour = start_hour
+        self.end_hour = end_hour
+        self.on_range_pick = on_range_pick
+        self._booked = set()
+        self._range_start = None
+        self._range_end = None
+
+        self.scroller = ScrollableFrame(self, height=height)
+        self.scroller.pack(fill="both", expand=True)
+        self._buttons = {}
+        self._slots = []
+        self._build_slots()
+
+    def _build_slots(self):
+        for w in self.scroller.body.winfo_children():
+            w.destroy()
+        self._buttons = {}
+        self._slots = []
+        t = self.start_hour * 60
+        end = self.end_hour * 60
+        while t < end:
+            hh, mm = divmod(t, 60)
+            self._slots.append(f"{hh:02d}:{mm:02d}")
+            t += self.SLOT_MINUTES
+
+        for i, slot in enumerate(self._slots):
+            end_label = self._add_minutes(slot, self.SLOT_MINUTES)
+            btn = tk.Label(self.scroller.body, text=f"{slot} \u2013 {end_label}",
+                            bg=theme.SURFACE, fg=theme.TEXT, font=(theme.FONT_FAMILY, 9),
+                            anchor="w", padx=10, pady=7, cursor="hand2")
+            btn.pack(fill="x", pady=1)
+            btn.bind("<Button-1>", lambda e, s=slot: self._on_click(s))
+            btn.bind("<Enter>", lambda e, s=slot: self._on_hover(s))
+            self._buttons[slot] = btn
+        self._repaint()
+
+    def set_booked(self, ranges):
+        """`ranges`: iterable of (start 'HH:MM', end 'HH:MM') spans already
+        taken - every slot they touch is shown as booked and unclickable."""
+        booked = set()
+        for s, e in ranges:
+            t = (self._to_minutes(s) // self.SLOT_MINUTES) * self.SLOT_MINUTES
+            te = self._to_minutes(e)
+            while t < te:
+                hh, mm = divmod(t, 60)
+                booked.add(f"{hh:02d}:{mm:02d}")
+                t += self.SLOT_MINUTES
+        self._booked = booked
+        self._range_start = None
+        self._range_end = None
+        self._repaint()
+
+    def clear_selection(self):
+        self._range_start = None
+        self._range_end = None
+        self._repaint()
+
+    def get_range(self):
+        if self._range_start and self._range_end:
+            return self._range_start, self._add_minutes(self._range_end, self.SLOT_MINUTES)
+        return None, None
+
+    def set_range(self, start, end):
+        """Programmatically pre-select a range, e.g. to seed the timeline with
+        an existing booking's current time when rescheduling. `start`/`end`
+        use the same 'HH:MM' format returned by `get_range()` (end exclusive)."""
+        if not (start and end):
+            return
+        self._range_start = start
+        self._range_end = self._add_minutes(end, -self.SLOT_MINUTES)
+        self._repaint()
+
+    def _on_click(self, slot):
+        if slot in self._booked:
+            return
+        if self._range_start is None or (self._range_start and self._range_end):
+            self._range_start, self._range_end = slot, None
+        else:
+            lo, hi = sorted((self._range_start, slot), key=self._to_minutes)
+            if self._span_is_free(lo, hi):
+                self._range_start, self._range_end = lo, hi
+                if self.on_range_pick:
+                    s, e = self.get_range()
+                    self.on_range_pick(s, e)
+            else:
+                self._range_start, self._range_end = slot, None
+        self._repaint()
+
+    def _on_hover(self, slot):
+        if self._range_start and not self._range_end:
+            self._repaint(preview=slot)
+
+    def _span_is_free(self, lo, hi):
+        t = self._to_minutes(lo)
+        end = self._to_minutes(hi)
+        while t <= end:
+            hh, mm = divmod(t, 60)
+            if f"{hh:02d}:{mm:02d}" in self._booked:
+                return False
+            t += self.SLOT_MINUTES
+        return True
+
+    def _span_set(self, lo, hi):
+        out = set()
+        t = self._to_minutes(lo)
+        end = self._to_minutes(hi)
+        while t <= end:
+            hh, mm = divmod(t, 60)
+            out.add(f"{hh:02d}:{mm:02d}")
+            t += self.SLOT_MINUTES
+        return out
+
+    def _repaint(self, preview=None):
+        preview_range = set()
+        if preview and self._range_start and not self._range_end:
+            lo, hi = sorted((self._range_start, preview), key=self._to_minutes)
+            if self._span_is_free(lo, hi):
+                preview_range = self._span_set(lo, hi)
+
+        picked_range = self._span_set(self._range_start, self._range_end) \
+            if (self._range_start and self._range_end) else set()
+
+        for slot, btn in self._buttons.items():
+            if slot in self._booked:
+                btn.configure(bg=theme.NEUTRAL, fg=theme.MUTED_TEXT, cursor="arrow")
+            elif slot in picked_range or slot == self._range_start:
+                btn.configure(bg=theme.PRIMARY, fg="white", cursor="hand2")
+            elif slot in preview_range:
+                btn.configure(bg=theme.PRIMARY_SOFT, fg=theme.PRIMARY, cursor="hand2")
+            else:
+                btn.configure(bg=theme.SURFACE, fg=theme.TEXT, cursor="hand2")
+
+    @staticmethod
+    def _to_minutes(hhmm):
+        h, m = hhmm.split(":")
+        return int(h) * 60 + int(m)
+
+    @staticmethod
+    def _add_minutes(hhmm, delta):
+        total = TimeSlotTimeline._to_minutes(hhmm) + delta
+        h, m = divmod(total, 60)
+        return f"{h:02d}:{m:02d}"
+
+
+# ==========================================================================
+# Combined "pick a date, then click a time slot" widget - the same click-to-
+# book flow the student booking form uses, packaged up so every other place
+# in the app that needs a booking date/time (new bookings, reschedules) can
+# reuse it instead of asking people to type dates and times by hand.
+# ==========================================================================
+class DateTimeRangePicker(tk.Frame):
+    """`BigCalendar` + `TimeSlotTimeline` bundled together with a legend and
+    a "Selected: ..." status line. Optionally pre-seeded with an existing
+    date/time (for rescheduling) and hooked up to a `booked_provider`
+    callback that supplies already-taken ranges for whichever date is
+    currently selected, so double-bookings are visible before you submit."""
+
+    def __init__(self, parent, on_change=None, initial_date=None,
+                 initial_start=None, initial_end=None,
+                 start_hour=7, end_hour=22, timeline_height=260):
+        super().__init__(parent, bg=theme.SURFACE)
+        self.on_change = on_change
+        self._booked_provider = None
+        self._pending_initial = (initial_start, initial_end) if (initial_start and initial_end) else None
+
+        steps = tk.Frame(self, bg=theme.SURFACE)
+        steps.pack(fill="both", expand=True)
+
+        cal_col = tk.Frame(steps, bg=theme.SURFACE)
+        cal_col.pack(side="left", padx=(0, 20), anchor="n")
+        tk.Label(cal_col, text="1. Pick a date", bg=theme.SURFACE, fg=theme.TEXT,
+                 font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w", pady=(0, 6))
+        self.calendar = BigCalendar(cal_col, on_pick=self._on_date_pick, initial=initial_date)
+        self.calendar.pack()
+
+        time_col = tk.Frame(steps, bg=theme.SURFACE)
+        time_col.pack(side="left", fill="both", expand=True)
+        tk.Label(time_col, text="2. Pick a time \u2014 click a slot, then click again to set the end",
+                 bg=theme.SURFACE, fg=theme.TEXT, font=(theme.FONT_FAMILY, 9, "bold")).pack(anchor="w", pady=(0, 6))
+
+        legend = tk.Frame(time_col, bg=theme.SURFACE)
+        legend.pack(anchor="w", pady=(0, 6))
+        for color, text in ((theme.SURFACE, "Available"), (theme.PRIMARY, "Selected"), (theme.NEUTRAL, "Booked")):
+            sw = tk.Frame(legend, bg=color, width=12, height=12, highlightthickness=1,
+                          highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
+            sw.pack(side="left", padx=(0, 4))
+            sw.pack_propagate(False)
+            tk.Label(legend, text=text, bg=theme.SURFACE, fg=theme.MUTED_TEXT,
+                     font=(theme.FONT_FAMILY, 8)).pack(side="left", padx=(0, 12))
+
+        self.timeline = TimeSlotTimeline(time_col, start_hour=start_hour, end_hour=end_hour,
+                                          on_range_pick=lambda s, e: self._notify(),
+                                          height=timeline_height)
+        self.timeline.pack(fill="both", expand=True)
+
+        self.selection_lbl = tk.Label(self, text="Select a date and time above to continue.",
+                                       bg=theme.SURFACE, fg=theme.MUTED_TEXT, font=(theme.FONT_FAMILY, 9))
+        self.selection_lbl.pack(anchor="w", pady=(10, 0))
+
+    def set_booked_provider(self, fn):
+        """`fn(date_iso_str) -> [(start, end), ...]` of ranges already taken
+        for that date. Called once immediately and again every time the
+        selected date changes."""
+        self._booked_provider = fn
+        self.refresh_booked()
+
+    def refresh_booked(self):
+        if not self._booked_provider:
+            return
+        target_date = self.calendar.get_selected().isoformat()
+        ranges = self._booked_provider(target_date)
+        self.timeline.set_booked(ranges)  # clears any existing selection
+        if self._pending_initial:
+            s, e = self._pending_initial
+            self._pending_initial = None
+            self.timeline.set_range(s, e)
+        self._notify()
+
+    def _on_date_pick(self, _picked_date):
+        self.refresh_booked()
+
+    def _notify(self):
+        s, e = self.timeline.get_range()
+        if s and e:
+            d = self.calendar.get_selected()
+            self.selection_lbl.configure(
+                text=f"Selected: {d.strftime('%a, %d %b %Y')}  \u2022  {s} \u2013 {e}",
+                fg=theme.PRIMARY)
+        else:
+            self.selection_lbl.configure(text="Select a date and time above to continue.",
+                                          fg=theme.MUTED_TEXT)
+        if self.on_change:
+            self.on_change()
+
+    def get_selection(self):
+        """Returns (date_iso, start, end); start/end are None if no time slot
+        has been picked yet."""
+        s, e = self.timeline.get_range()
+        return self.calendar.get_selected().isoformat(), s, e
 
 
 # ==========================================================================
